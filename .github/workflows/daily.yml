@@ -2,9 +2,9 @@ name: Veille quotidienne
 
 on:
   schedule:
-    # 05:17 UTC = 06:17 à Paris/Stockholm en hiver, 07:17 en été.
+    # 7:00 UTC = 08:00 à Paris/Stockholm en hiver, 07:00 en été.
     # Minute décalée volontairement : les débuts d'heure sont les plus chargés chez GitHub.
-    - cron: '17 5 * * *'
+    - cron: '00 7 * * *'
   workflow_dispatch:
 
 # Nécessaire pour que le workflow puisse commiter data/seen.json.
