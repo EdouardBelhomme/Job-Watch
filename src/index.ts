@@ -6,7 +6,7 @@ import { ats } from './sources/ats.js';
 import { franceTravail } from './sources/franceTravail.js';
 import { jobtech } from './sources/jobtech.js';
 import { jobtechLinks } from './sources/jobtechLinks.js';
-import type { Job, JobSource, SourceSkip } from './types.js';
+import type { Job, JobSource, ScoredJob, SourceSkip } from './types.js';
 
 /** L'ordre compte : quand deux sources ont la même annonce, la première citée l'emporte. */
 const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
@@ -63,9 +63,7 @@ async function main() {
   });
 
   const scored = [...jobs.values()].map(scoreJob);
-  const kept = scored
-    .filter((job) => !job.excluded && job.score >= thresholds.limite)
-    .sort((a, b) => b.score - a.score);
+  const kept = scored.filter((job) => job.block !== null).sort((a, b) => b.score - a.score);
 
   // Dans la CI, le détail des offres de certaines sources ne doit pas finir dans les journaux.
   const inCi = Boolean(process.env.GITHUB_ACTIONS);
@@ -92,7 +90,10 @@ async function main() {
     console.log(`${area.padEnd(15)} ${count([...jobs.values()])} collectées, ${count(kept)} retenues`);
   }
   const excluded = scored.filter((job) => job.excluded).length;
-  console.log(`${jobs.size} offres collectées, ${kept.length} retenues (${excluded} exclues sur l'intitulé)`);
+  const ineligible = scored.filter((job) => !job.excluded && !job.eligible).length;
+  console.log(`${jobs.size} offres collectées, ${kept.length} retenues (${excluded} exclues sur l'intitulé, ${ineligible} sans stack ni intitulé de développeur)`);
+  const inBlock = (block: ScoredJob['block']) => kept.filter((job) => job.block === block).length;
+  console.log(`Blocs : ${inBlock('top')} à voir en premier (≥ ${thresholds.top}), ${inBlock('aRegarder')} à regarder (≥ ${thresholds.aRegarder}), ${inBlock('limite')} limite (≥ ${thresholds.limite})`);
 
   // Soirée 2 : dédoublonnage inter-sources, data/seen.json, envoi du mail.
 

@@ -59,11 +59,19 @@ export interface JobSource {
   fetchJobs(ctx: FetchContext): Promise<Job[]>;
 }
 
+/** Bloc du mail. */
+export type Block = 'top' | 'aRegarder' | 'limite';
+
 export interface ScoredJob extends Job {
   score: number;
   /** Libellés des règles déclenchées, affichés dans le mail pour comprendre le score. */
   reasons: string[];
   /** Étiquettes d'information (« suédois requis », « télétravail complet »…). */
   flags: string[];
+  /** Intitulé hors sujet (commercial, stage, alternance…). */
   excluded: boolean;
+  /** Au moins une règle d'entrée déclenchée : stack ou intitulé de développeur. */
+  eligible: boolean;
+  /** Bloc du mail, ou null si l'offre n'est pas retenue (exclue, non éligible ou sous le seuil). */
+  block: Block | null;
 }

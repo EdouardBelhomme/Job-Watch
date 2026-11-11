@@ -4,7 +4,21 @@
  * Les motifs s'appliquent à un texte normalisé : minuscules et sans accents
  * (« développeur » → « developpeur », « säljare » → « saljare », « år » → « ar »).
  * Écrire les motifs sans accents.
+ *
+ * Le suédois colle les mots (« Frontendutvecklare », « Lösningsarkitekt », « Javautvecklare ») :
+ * les motifs d'intitulé concernés n'exigent donc pas de limite de mot autour de utvecklare,
+ * frontend, backend, fullstack et arkitekt.
  */
+
+/**
+ * Rôle d'une règle au-delà de son poids (appliqué dans src/score.ts) :
+ *  - 'entry'            : règle de stack ou intitulé de développeur. Une offre qui n'en déclenche
+ *                         aucune n'est jamais retenue, quel que soit son score.
+ *  - 'junior'           : bonus annulé s'il ne vient que de la description et que l'intitulé est senior.
+ *  - 'senior-title'     : intitulé senior, lead ou architecte. Plafonne l'offre au bloc « Limite ».
+ *  - 'other-tech-title' : intitulé centré sur une techno non maîtrisée. Plafonne aussi au bloc « Limite ».
+ */
+export type RuleRole = 'entry' | 'junior' | 'senior-title' | 'other-tech-title';
 
 export interface Rule {
   label: string;
@@ -12,6 +26,7 @@ export interface Rule {
   weight: number;
   /** 'title' : intitulé seul. 'any' : intitulé + description. */
   scope: 'title' | 'any';
+  role?: RuleRole;
 }
 
 export interface FlagRule {
@@ -32,23 +47,29 @@ export const titleExclusions: RegExp[] = [
   /\b(directeur|director|head of|cto|vp|chef de projet|product owner|scrum master|projektledare)\b/,
 ];
 
+/** « Java », « Android »… suivis ou non de « utvecklare » collé (Javautvecklare, Android-utvecklare). */
+const techInTitle = (names: string) => new RegExp(String.raw`\b(${names})(utvecklare)?\b`);
+
 export const rules: Rule[] = [
-  // --- Stack principale ---
-  { label: 'TypeScript', pattern: /\btypescript\b/, weight: 4, scope: 'any' },
-  { label: 'React', pattern: /\breact(\.?js)?\b/, weight: 4, scope: 'any' },
-  { label: 'Node.js', pattern: /\bnode(\.?js)?\b/, weight: 4, scope: 'any' },
-  { label: 'Next.js', pattern: /\bnext\.?js\b/, weight: 2, scope: 'any' },
-  { label: 'JavaScript', pattern: /\bjavascript\b/, weight: 2, scope: 'any' },
+  // --- Stack principale (règles d'entrée) ---
+  { label: 'TypeScript', pattern: /\btypescript\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'React', pattern: /\breact(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'Node.js', pattern: /\bnode(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'Next.js', pattern: /\bnext\.?js\b/, weight: 2, scope: 'any', role: 'entry' },
+  { label: 'JavaScript', pattern: /\bjavascript\b/, weight: 2, scope: 'any', role: 'entry' },
   { label: 'NestJS / Express', pattern: /\b(nest\.?js|express(\.js)?)\b/, weight: 1, scope: 'any' },
 
-  // --- Intitulé du poste ---
-  { label: 'Full-stack', pattern: /\bfull[\s-]?stack\b/, weight: 4, scope: 'title' },
-  { label: 'Front / back', pattern: /\b(front|back)[\s-]?end\b/, weight: 3, scope: 'title' },
+  // --- Intitulé de développeur (règles d'entrée) ---
+  { label: 'Full-stack', pattern: /full[\s-]?stack/, weight: 4, scope: 'title', role: 'entry' },
+  { label: 'Front / back', pattern: /(front|back)[\s-]?end/, weight: 3, scope: 'title', role: 'entry' },
   {
     label: 'Développeur',
-    pattern: /\b(developpeur|developpeuse|developer|utvecklare|software engineer|ingenieur logiciel|programmerare)\b/,
+    // « utvecklare » est reconnu à l'intérieur d'un mot, sauf dans les métiers non techniques
+    // (affärsutvecklare = business developer, verksamhetsutvecklare…).
+    pattern: /\b(developpeur|developpeuse|developers?|software engineer|ingenieur logiciel|programmerare)\b|(?<!affars|verksamhets|organisations|kompetens)utvecklare/,
     weight: 2,
     scope: 'title',
+    role: 'entry',
   },
   { label: 'Web', pattern: /\bweb\b/, weight: 1, scope: 'title' },
 
@@ -58,8 +79,15 @@ export const rules: Rule[] = [
     pattern: /\b(junior|debutant|jeune diplome|premier emploi|first job|entry[\s-]level|graduate|new grad|nyexaminerad|nyexad|trainee)\b/,
     weight: 4,
     scope: 'any',
+    role: 'junior',
   },
-  { label: 'Senior', pattern: /\b(senior|confirme|experimente|expert|lead|principal|staff|architecte|architect|arkitekt)\b/, weight: -6, scope: 'title' },
+  {
+    label: 'Senior',
+    pattern: /\b(seniora?|confirme|experimente|expert|lead|principal|staff|architecte|architect)\b|arkitekt/,
+    weight: -6,
+    scope: 'title',
+    role: 'senior-title',
+  },
   { label: 'Senior (description)', pattern: /\b(senior|lead developer|tech lead)\b/, weight: -2, scope: 'any' },
   { label: '5 ans et plus demandés', pattern: /\b([5-9]|1\d)\s*\+?\s*(ans|annees|years|ars?)\b/, weight: -4, scope: 'any' },
 
@@ -81,7 +109,8 @@ export const rules: Rule[] = [
   },
 
   // --- Langue (Stockholm) : anglais bienvenu, suédois courant pénalisé mais pas exclu ---
-  { label: 'Anglais comme langue de travail', pattern: /\b(english[\s-]speaking|working language is english|fluent in english|engelska)\b/, weight: 1, scope: 'any' },
+  // Formulations explicites seulement : « engelska » seul figure dans presque toute annonce suédoise.
+  { label: 'Anglais comme langue de travail', pattern: /\b(english[\s-]speaking|working language is english|fluent in english)\b/, weight: 1, scope: 'any' },
   {
     label: 'Suédois courant demandé',
     pattern: /\b(flytande (i )?svenska|svenska i tal och skrift|goda kunskaper i svenska|fluent (in )?swedish|swedish is (required|a must)|obehindrat (i )?svenska)\b/,
@@ -90,13 +119,16 @@ export const rules: Rule[] = [
   },
 
   // --- Technos non maîtrisées : pénalisées, jamais exclues ---
-  { label: 'Poste centré Django / Python', pattern: /\b(django|python)\b/, weight: -5, scope: 'title' },
-  { label: 'Poste centré Swift / iOS', pattern: /\b(swift|ios)\b/, weight: -5, scope: 'title' },
+  { label: 'Poste centré Django / Python', pattern: techInTitle('django|python'), weight: -5, scope: 'title', role: 'other-tech-title' },
+  { label: 'Poste centré Swift / iOS', pattern: techInTitle('swift|ios'), weight: -5, scope: 'title', role: 'other-tech-title' },
   {
     label: 'Poste centré autre techno',
-    pattern: /\b(java|php|symfony|laravel|dotnet|cobol|sap|salesforce|android|kotlin|ruby|golang|rust|embarque|embedded|data engineer|data scientist|devops|sre|qa|testeur|testare)\b|\.net\b|\bc(#|\+\+)/,
+    pattern: new RegExp(
+      `${techInTitle('java|php|symfony|laravel|dotnet|cobol|sap|salesforce|android|kotlin|ruby|golang|rust|embarque|embedded|data engineer|data scientist|devops|sre|qa|testeur|testare').source}|\\.net\\b|\\bc(#|\\+\\+)`,
+    ),
     weight: -5,
     scope: 'title',
+    role: 'other-tech-title',
   },
   { label: 'Django', pattern: /\bdjango\b/, weight: -1, scope: 'any' },
   { label: 'Swift', pattern: /\bswift\b/, weight: -1, scope: 'any' },
@@ -110,7 +142,10 @@ export const flagRules: FlagRule[] = [
   { flag: 'ESN / consulting', pattern: /\b(esn|ssii|societe de (conseil|services)|chez (nos|le) clients?|konsult(bolag|uppdrag)?|consultant)\b/ },
 ];
 
-/** Seuils des trois blocs du mail. En dessous de `limite`, l'offre n'est pas envoyée. */
+/**
+ * Seuils des trois blocs du mail. En dessous de `limite`, l'offre n'est pas envoyée.
+ * Une offre plafonnée (intitulé senior ou autre techno) ne dépasse jamais `aRegarder - 1`.
+ */
 export const thresholds = {
   top: 10,
   aRegarder: 5,
