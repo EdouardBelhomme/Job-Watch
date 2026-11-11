@@ -13,6 +13,8 @@ export interface Job {
    * L'orchestrateur ne garde qu'un exemplaire : celui de la source listée en premier.
    */
   alsoKnownAs?: string[];
+  /** Intitulés différents sous lesquels la même annonce a été publiée (doublons fusionnés). */
+  otherTitles?: string[];
   area: Area;
   title: string;
   company: string | null;

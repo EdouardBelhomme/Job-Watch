@@ -226,7 +226,7 @@ test('envoi : un échec SMTP, des identifiants absents ou plusieurs destinataire
 
 const FILED = 'https://careers.filed.com/jobs/8225314-fullstack-developer-python-react';
 
-test('dédoublonnage par lien : deux offres vers la même annonce n’en font qu’une, la plus complète', () => {
+test('dédoublonnage par lien : deux offres vers la même annonce n’en font qu’une', () => {
   // « Fullstack-utvecklare till Filed » et « Senior Fullstack-utvecklare till Filed » : deux annonces
   // Platsbanken, un seul lien careers.filed.com.
   const regular = job({ id: 'jobtech:31716477', title: 'Fullstack-utvecklare till Filed', company: 'Filed AB', url: FILED, description: 'x'.repeat(4311) });
@@ -288,7 +288,6 @@ test('contrat : étiquettes normalisées en français, jamais coupées au milieu
   assert.deepEqual(contractTags('Visstidsanställning'), ['CDD']);
   assert.deepEqual(contractTags('Tidsbegränsad anställning – 6 månader – upp till 12 månader – Heltid'), ['CDD 6 mois à 12 mois', 'Temps plein']);
   assert.deepEqual(contractTags('Tidsbegränsad anställning – 12 månader – upp till 2 år – Heltid'), ['CDD 12 mois à 2 ans', 'Temps plein']);
-  assert.deepEqual(contractTags('Vanlig anställning – 6 månader eller längre – Deltid'), ['CDD 6 mois ou plus', 'Temps partiel']);
   for (const fullTime of ['FullTime', 'FULL_TIME', 'Full-time', 'Heltid']) assert.deepEqual(contractTags(fullTime), ['Temps plein']);
   assert.deepEqual(contractTags(null), []);
 
@@ -318,4 +317,56 @@ test('mail : le bloc « Limite » tient en une ligne par offre, les autres blocs
   assert.match(row, /score 3/);
   assert.doesNotMatch(row, /Texte du bloc limite|CDI|hybride|Développeur \(\+2\)/);
   assert.equal(row.split('<tr>').length - 1, 1, 'une seule ligne de tableau');
+});
+
+test('dédoublonnage par lien : à lien identique, l’offre la mieux notée est gardée et l’autre intitulé est mentionné', () => {
+  // Cas réel Filed : la version « Senior » a la description la plus longue mais est plafonnée à 4.
+  const stack = 'TypeScript, React. ';
+  const regular = scoreJob(job({ id: 'jobtech:31716477', title: 'Fullstack-utvecklare till Filed', company: 'Filed AB', url: FILED, description: stack }));
+  const senior = scoreJob(job({ id: 'jobtech:31716456', title: 'Senior Fullstack-utvecklare till Filed', company: 'Filed AB', url: FILED, description: stack + 'x'.repeat(500) }));
+  assert.ok(regular.score > senior.score && senior.description.length > regular.description.length);
+
+  for (const input of [[regular, senior], [senior, regular]]) {
+    const { jobs, duplicates } = dedupe(input, (j) => j.score);
+    assert.equal(duplicates, 1);
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0]!.id, 'jobtech:31716477');
+    assert.equal(jobs[0]!.block, 'top');
+    assert.deepEqual(jobs[0]!.alsoKnownAs, ['jobtech:31716456']);
+    assert.deepEqual(jobs[0]!.otherTitles, ['Senior Fullstack-utvecklare till Filed']);
+  }
+
+  const [kept] = dedupe([regular, senior], (j) => j.score).jobs;
+  const html = renderMail({ date: new Date(), jobs: [kept!], sources: [], stats, ai: null }).html;
+  assert.match(html, /Fullstack-utvecklare till Filed<\/a>\s*<div[^>]*>aussi publiée sous : Senior Fullstack-utvecklare till Filed<\/div>/);
+  // seen.json retient les deux identifiants : la version écartée ne reviendra pas demain.
+  assert.equal(isSeen(updateSeen({}, [kept!], new Date()), senior), true);
+});
+
+test('dédoublonnage : hors lien identique, le score ne départage pas, et un même intitulé n’est pas mentionné', () => {
+  // Cas réel I-Ray : l'extrait de JobAd Links (743 caractères) était mieux noté que l'annonce complète.
+  const full = scoreJob(job({ id: 'jobtech:31703303', title: 'Systemutvecklare', company: 'I-Ray IT Solutions AB', description: `Senior. 10 års erfarenhet. ${'x'.repeat(5000)}` }));
+  const brief = scoreJob(job({ id: 'jobtech-links:05d8', source: 'jobtech-links', title: 'Systemutvecklare (m/f/d)', company: 'I-Ray IT Solutions', description: 'React.' }));
+  assert.ok(brief.score > full.score);
+
+  const { jobs } = dedupe([brief, full], (j) => j.score);
+  assert.deepEqual(jobs.map((j) => j.id), ['jobtech:31703303']);
+  assert.equal(jobs[0]!.otherTitles, undefined);
+  assert.doesNotMatch(renderMail({ date: new Date(), jobs, sources: [], stats, ai: null }).html, /aussi publiée sous/);
+});
+
+test('contrat : seul « tills vidare » donne CDI, une durée seule n’est pas un CDD', () => {
+  // « Vanlig anställning – 6 månader eller längre » : 42 offres le 11/11/2026, souvent une période d'essai.
+  assert.deepEqual(contractTags('Vanlig anställning – 6 månader eller längre – Heltid'), ['6 mois ou plus', 'Temps plein']);
+  assert.deepEqual(contractTags('Vanlig anställning – 6 månader eller längre – Deltid'), ['6 mois ou plus', 'Temps partiel']);
+  assert.deepEqual(contractTags('Vanlig anställning – 12 månader – upp till 2 år – Heltid'), ['12 mois à 2 ans', 'Temps plein']);
+  assert.deepEqual(contractTags('Vanlig anställning – 11 dagar – upp till 3 månader – Heltid'), ['11 jours à 3 mois', 'Temps plein']);
+  assert.deepEqual(contractTags('Sommarjobb / feriejobb – 6 månader eller längre – Heltid'), ['6 mois ou plus', 'Temps plein', "Job d'été"]);
+  // « Tills vidare » l'emporte sur toute durée.
+  assert.deepEqual(contractTags('Vanlig anställning – Tills vidare – Heltid'), ['CDI', 'Temps plein']);
+  // CDD seulement quand la source le dit.
+  for (const explicit of ['Visstidsanställning', 'Vikariat', 'Fixed-term', 'Temporary']) assert.deepEqual(contractTags(explicit), ['CDD'], explicit);
+  assert.deepEqual(contractTags('Visstidsanställning – 6 månader eller längre'), ['CDD 6 mois ou plus']);
+  // « Contract » seul est ambigu : gardé tel quel.
+  assert.deepEqual(contractTags('Contract'), ['Contract']);
 });

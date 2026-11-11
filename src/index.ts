@@ -72,18 +72,17 @@ async function main() {
 
   const { jobs: collected, reports } = await collect();
 
-  const { jobs: unique, duplicates } = dedupe(collected);
+  // Le score vient avant le dédoublonnage : à lien identique, on garde l'offre la mieux notée.
+  const { jobs: unique, duplicates } = dedupe(collected.map(scoreJob), (job) => job.score);
   const seen = await loadSeen();
-  const fresh = unique.filter((job) => !isSeen(seen, job));
-
-  const scored = fresh.map(scoreJob);
+  const scored = unique.filter((job) => !isSeen(seen, job));
   const kept = scored.filter((job) => job.block !== null).sort((a, b) => b.score - a.score);
   const excluded = scored.filter((job) => job.excluded).length;
   const ineligible = scored.filter((job) => !job.excluded && !job.eligible).length;
   const stats: RunStats = {
     collected: collected.length,
     duplicates,
-    alreadySent: unique.length - fresh.length,
+    alreadySent: unique.length - scored.length,
     excluded,
     ineligible,
     belowThreshold: scored.length - kept.length - excluded - ineligible,
@@ -101,7 +100,7 @@ async function main() {
   console.log(`${kept.length} retenues (${stats.excluded} exclues sur l'intitulé, ${stats.ineligible} sans stack ni intitulé de développeur, ${stats.belowThreshold} sous le seuil)`);
   for (const area of ['bordeaux', 'stockholm'] as const) {
     const count = (list: Job[]) => list.filter((job) => job.area === area).length;
-    console.log(`${area.padEnd(15)} ${count(fresh)} nouvelles, ${count(kept)} retenues`);
+    console.log(`${area.padEnd(15)} ${count(scored)} nouvelles, ${count(kept)} retenues`);
   }
   const inBlock = (block: ScoredJob['block']) => kept.filter((job) => job.block === block).length;
   console.log(`Blocs : ${inBlock('top')} à voir en premier (≥ ${thresholds.top}), ${inBlock('aRegarder')} à regarder (≥ ${thresholds.aRegarder}), ${inBlock('limite')} limite (≥ ${thresholds.limite})`);

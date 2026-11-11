@@ -77,12 +77,16 @@ function titleHtml(job: ScoredJob, size: number): string {
     : `<span style="${style}">${escapeHtml(job.title)}</span>`;
 }
 
+/** Mention discrète quand la même annonce existe sous d'autres intitulés. */
+const otherTitlesOf = (job: ScoredJob) => (job.otherTitles?.length ? `aussi publiée sous : ${escapeHtml(job.otherTitles.join(' ; '))}` : '');
+
 const placeOf = (job: ScoredJob) => `${escapeHtml(job.company ?? 'Entreprise non précisée')} · ${escapeHtml(truncateWords(job.location, 60))}`;
 
 /** Format compact du bloc « Limite » : une ligne par offre, sans étiquettes ni extrait. */
 function compactJobHtml(job: ScoredJob): string {
+  const others = otherTitlesOf(job);
   return `<tr><td style="padding:6px 0;border-bottom:1px solid #f3f4f6;font-size:14px;line-height:1.4">
-${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· score ${job.score}</span>
+${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· score ${job.score}</span>${others ? ` <span style="color:#9ca3af;font-size:12px">· ${others}</span>` : ''}
 </td></tr>`;
 }
 
@@ -94,8 +98,10 @@ function jobHtml(job: ScoredJob): string {
       ? `<div style="margin-top:4px;color:#4b5563;font-size:14px;line-height:1.4;font-style:italic">${escapeHtml(excerpt(job.description))}</div>`
       : '';
   const tags = tagsOf(job);
+  const others = otherTitlesOf(job);
   return `<tr><td style="padding:12px 0;border-bottom:1px solid #e5e7eb">
 ${title}
+${others ? `<div style="margin-top:1px;color:#9ca3af;font-size:12px">${others}</div>` : ''}
 <div style="margin-top:2px;color:#374151;font-size:14px">${placeOf(job)}</div>
 ${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}
 ${summary}
