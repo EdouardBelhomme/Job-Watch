@@ -1,4 +1,5 @@
 import { thresholds } from '../config/scoring.js';
+import { contractTags, truncateWords } from './contract.js';
 import { describeSource, type RunStats } from './report.js';
 import type { Area, Block, ScoredJob, SourceReport } from './types.js';
 
@@ -39,12 +40,9 @@ export function escapeHtml(text: string): string {
 
 const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
 
-/** Début de la description, coupé sur un mot. Sert de repli tant que l'IA n'a pas résumé l'offre. */
+/** Début de la description, coupé sur un mot entier. Sert de repli tant que l'IA n'a pas résumé l'offre. */
 export function excerpt(description: string, max = EXCERPT_LENGTH): string {
-  const text = description.replace(/\s+/g, ' ').trim();
-  if (text.length <= max) return text;
-  const cut = text.slice(0, max);
-  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), max - 40)).trimEnd()}…`;
+  return truncateWords(description, max);
 }
 
 export function subjectOf(jobs: ScoredJob[]): string {
@@ -63,19 +61,33 @@ function tagHtml(label: string, background: string, color: string): string {
 
 function tagsOf(job: ScoredJob): string {
   const tags = job.tags.map((tag) => tagHtml(tag, '#dbeafe', '#1e3a8a'));
-  if (job.contractType) tags.push(tagHtml(excerpt(job.contractType, 40), '#f3f4f6', '#374151'));
-  if (job.salary) tags.push(tagHtml(excerpt(job.salary, 60), '#dcfce7', '#14532d'));
+  for (const contract of contractTags(job.contractType)) tags.push(tagHtml(contract, '#f3f4f6', '#374151'));
+  if (job.salary) tags.push(tagHtml(truncateWords(job.salary, 60), '#dcfce7', '#14532d'));
   for (const flag of job.flags) {
     tags.push(WARNING_FLAGS.has(flag) ? tagHtml(flag, '#ffedd5', '#9a3412') : tagHtml(flag, '#f3f4f6', '#374151'));
   }
   return tags.join('');
 }
 
+/** Intitulé cliquable. Seuls les liens http(s) deviennent des liens. */
+function titleHtml(job: ScoredJob, size: number): string {
+  const style = `font-size:${size}px;font-weight:600`;
+  return /^https?:\/\//i.test(job.url)
+    ? `<a href="${escapeHtml(job.url)}" style="color:#1d4ed8;text-decoration:none;${style}">${escapeHtml(job.title)}</a>`
+    : `<span style="${style}">${escapeHtml(job.title)}</span>`;
+}
+
+const placeOf = (job: ScoredJob) => `${escapeHtml(job.company ?? 'Entreprise non précisée')} · ${escapeHtml(truncateWords(job.location, 60))}`;
+
+/** Format compact du bloc « Limite » : une ligne par offre, sans étiquettes ni extrait. */
+function compactJobHtml(job: ScoredJob): string {
+  return `<tr><td style="padding:6px 0;border-bottom:1px solid #f3f4f6;font-size:14px;line-height:1.4">
+${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· score ${job.score}</span>
+</td></tr>`;
+}
+
 function jobHtml(job: ScoredJob): string {
-  // Seuls les liens http(s) deviennent cliquables.
-  const title = /^https?:\/\//i.test(job.url)
-    ? `<a href="${escapeHtml(job.url)}" style="color:#1d4ed8;text-decoration:none;font-size:16px;font-weight:600">${escapeHtml(job.title)}</a>`
-    : `<span style="font-size:16px;font-weight:600">${escapeHtml(job.title)}</span>`;
+  const title = titleHtml(job, 16);
   const summary = job.summary
     ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.summary)}</div>`
     : job.description.trim()
@@ -84,7 +96,7 @@ function jobHtml(job: ScoredJob): string {
   const tags = tagsOf(job);
   return `<tr><td style="padding:12px 0;border-bottom:1px solid #e5e7eb">
 ${title}
-<div style="margin-top:2px;color:#374151;font-size:14px">${escapeHtml(job.company ?? 'Entreprise non précisée')} · ${escapeHtml(excerpt(job.location, 60))}</div>
+<div style="margin-top:2px;color:#374151;font-size:14px">${placeOf(job)}</div>
 ${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}
 ${summary}
 <div style="margin-top:6px;color:#6b7280;font-size:12px">Score ${job.score} · ${escapeHtml(job.reasons.join(', '))} · via ${escapeHtml(job.source)}</div>
@@ -105,7 +117,7 @@ function blocksHtml(jobs: ScoredJob[]): string {
       sections.push(
         `<tr><td style="padding:12px 0 0;font-size:13px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:.04em">${areaTitle} (${inArea.length})</td></tr>`,
       );
-      sections.push(...inArea.map(jobHtml));
+      sections.push(...inArea.map(block === 'limite' ? compactJobHtml : jobHtml));
     }
   }
   return sections.join('\n');

@@ -13,6 +13,7 @@ import { franceTravail } from './sources/franceTravail.js';
 import { jobtech } from './sources/jobtech.js';
 import { jobtechLinks } from './sources/jobtechLinks.js';
 import type { Job, JobSource, ScoredJob, SourceReport } from './types.js';
+import { cleanUrl } from './url.js';
 
 const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
 
@@ -44,7 +45,8 @@ async function collect(): Promise<{ jobs: Job[]; reports: SourceReport[] }> {
       const error = result.reason instanceof Error ? result.reason.message : String(result.reason);
       return { ...common, status: 'error', error };
     }
-    jobs.push(...result.value);
+    // Liens sans paramètres de suivi ni suffixe de formulaire, quelle que soit la source.
+    jobs.push(...result.value.map((job) => ({ ...job, url: cleanUrl(job.url) })));
     return { ...common, status: 'ok', jobs: result.value.length };
   });
 

@@ -4,14 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import nodemailer from 'nodemailer';
+import { contractTags, truncateWords } from '../src/contract.js';
 import { dedupe, fingerprint } from '../src/dedupe.js';
 import { escapeHtml, excerpt, renderMail, subjectOf } from '../src/mail.js';
 import { scoreJob } from '../src/score.js';
 import { isSeen, loadSeen, saveSeen, seenKeys, updateSeen } from '../src/seen.js';
 import { parseRecipient, sendMail } from '../src/send.js';
+import { toJob as jobtechToJob } from '../src/sources/jobtech.js';
 import type { Job, SourceReport } from '../src/types.js';
+import { canonicalUrl, cleanUrl, isAdPage, pickAdUrl } from '../src/url.js';
 
+// Chaque offre factice a son propre lien d'annonce, dérivé de son identifiant.
 const job = (overrides: Partial<Job>): Job => ({
+  url: `https://arbetsformedlingen.se/platsbanken/annonser/${(overrides.id ?? 'jobtech:1').replace(/[^a-z0-9]+/gi, '-')}`,
   id: 'jobtech:1',
   source: 'jobtech',
   sourceId: '1',
@@ -20,7 +25,6 @@ const job = (overrides: Partial<Job>): Job => ({
   company: 'Deploja AB',
   location: 'Stockholm',
   description: 'React och JavaScript.',
-  url: 'https://arbetsformedlingen.se/platsbanken/annonser/1',
   publishedAt: null,
   contractType: null,
   experience: null,
@@ -146,7 +150,7 @@ test('mail : trois blocs, Bordeaux avant Stockholm, pied technique, contenu éch
   assert.doesNotMatch(mail.html, /<script>/);
   assert.match(mail.html, /Frontend &lt;script&gt;/);
   assert.doesNotMatch(mail.html, /href="javascript:/);
-  for (const tag of ['TypeScript', 'Tills vidare', '45 000 kr', 'hybride', 'suédois requis']) assert.ok(mail.html.includes(`>${tag}</span>`), tag);
+  for (const tag of ['TypeScript', 'CDI', '45 000 kr', 'hybride', 'suédois requis']) assert.ok(mail.html.includes(`>${tag}</span>`), tag);
   assert.match(mail.html, /Score \d+ · TypeScript \(\+4\)/);
   assert.match(mail.html, /jobtech : 205 offres/);
   assert.match(mail.html, /Knowit \(teamtailor\) : HTTP 503/);
@@ -216,4 +220,102 @@ test('envoi : un échec SMTP, des identifiants absents ou plusieurs destinataire
   const failed = await sendMail(outgoing, failing);
   assert.equal(failed.sent, false);
   assert.match(failed.sent ? '' : failed.reason, /535/);
+});
+
+// --- Corrections du 11/11/2026, sur des liens et libellés réels ---
+
+const FILED = 'https://careers.filed.com/jobs/8225314-fullstack-developer-python-react';
+
+test('dédoublonnage par lien : deux offres vers la même annonce n’en font qu’une, la plus complète', () => {
+  // « Fullstack-utvecklare till Filed » et « Senior Fullstack-utvecklare till Filed » : deux annonces
+  // Platsbanken, un seul lien careers.filed.com.
+  const regular = job({ id: 'jobtech:31716477', title: 'Fullstack-utvecklare till Filed', company: 'Filed AB', url: FILED, description: 'x'.repeat(4311) });
+  const senior = job({ id: 'jobtech:31716456', title: 'Senior Fullstack-utvecklare till Filed', company: 'Filed AB', url: `${FILED}/applications/new?promotion=2291000-arbetsformedlingen`, description: 'x'.repeat(4749) });
+  const other = job({ id: 'jobtech:3', title: 'Backendutvecklare', company: 'Filed AB', url: 'https://careers.filed.com/jobs/8225999-backend' });
+
+  const { jobs, duplicates } = dedupe([regular, senior, other]);
+
+  assert.equal(duplicates, 1);
+  assert.deepEqual(jobs.map((j) => j.id).sort(), ['jobtech:3', 'jobtech:31716456']);
+  assert.deepEqual(jobs.find((j) => j.id === 'jobtech:31716456')?.alsoKnownAs, ['jobtech:31716477']);
+
+  assert.equal(canonicalUrl(`https://www.careers.filed.com/jobs/8225314-fullstack-developer-python-react/?utm_source=x#apply`), canonicalUrl(FILED));
+  // Une liste d'offres ou un formulaire partagé n'identifie pas une annonce : pas de fusion.
+  const listing = [job({ id: 'jobtech:10', title: 'A', url: 'https://leovegasgroup.com/careers/open-positions/' }), job({ id: 'jobtech:11', title: 'B', url: 'https://leovegasgroup.com/careers/open-positions/' })];
+  assert.equal(dedupe(listing).jobs.length, 2);
+});
+
+test('liens : vers l’annonce, sans suffixe de formulaire ni paramètres de suivi', () => {
+  assert.equal(cleanUrl('https://career.deploja.se/jobs/8703854-frontendutvecklare/applications/new?promotion=2291277-arbetsformedlingen'), 'https://career.deploja.se/jobs/8703854-frontendutvecklare');
+  assert.equal(cleanUrl('https://needo.se/lediga-jobb/3313-software-engineer-till-rasta-lake-systems/?pnty_src=platsbanken'), 'https://needo.se/lediga-jobb/3313-software-engineer-till-rasta-lake-systems/');
+  // Les paramètres qui identifient l'annonce restent, dans leur forme d'origine.
+  assert.equal(cleanUrl('https://www.fi.se/sv/lediga-jobb/?rmpage=job&rmjob=2483&utm_medium=talentech_publishing&utm_source=jobtip'), 'https://www.fi.se/sv/lediga-jobb/?rmpage=job&rmjob=2483');
+  assert.equal(cleanUrl('https://tng.zerolime.se/ams/?f9542afd-e9cd-435d-8063-eea383202dc7&utm_source=AMS'), 'https://tng.zerolime.se/ams/?f9542afd-e9cd-435d-8063-eea383202dc7');
+  assert.equal(cleanUrl('https://isgnordic.weselect.com/p/73142-projektledare?utm_source=ams#apply-form'), 'https://isgnordic.weselect.com/p/73142-projektledare');
+  assert.equal(cleanUrl('pas une url'), 'pas une url');
+
+  for (const form of [
+    'https://recruit.agile.nu/apply/jp-4e3b814ae3b7b1fd?source=platsbanken',
+    'https://pnty-apply.ponty-system.se/quest?id=8690&pnty_src=platsbanken',
+    'https://su.varbi.com/se/what:job/jobID:987582/type:job/where:125/apply:1',
+    'https://apply.recman.page/job_post.php?id=492860&apply_only&sub_id=1227&path=ams',
+    'https://www.adecco.com/sv-se/ansok?zlid=bed08cdf',
+    'https://leovegasgroup.com/careers/open-positions/',
+  ]) {
+    assert.equal(isAdPage(form), false, form);
+  }
+  assert.equal(isAdPage('https://www.fi.se/sv/lediga-jobb/?rmpage=job&rmjob=2483'), true);
+  assert.equal(isAdPage('https://ericsson-ab.contactrh.com/jobs/9669/44569213'), true);
+});
+
+test('liens : un lien de candidature qui n’est pas une annonce cède la place à la page de la source', () => {
+  const platsbanken = 'https://arbetsformedlingen.se/platsbanken/annonser/31718709';
+  assert.equal(pickAdUrl('https://recruit.agile.nu/apply/jp-4e3b814ae3b7b1fd?source=platsbanken', platsbanken), platsbanken);
+  assert.equal(pickAdUrl(null, platsbanken), platsbanken);
+  assert.equal(pickAdUrl(`${FILED}/applications/new?promotion=1`, platsbanken), FILED);
+
+  // Dans la source JobTech.
+  const hit = { id: '31718709', headline: 'Utvecklare', webpage_url: platsbanken };
+  assert.equal(jobtechToJob({ ...hit, application_details: { url: 'https://su.varbi.com/se/what:job/jobID:987582/type:job/where:125/apply:1' } }).url, platsbanken);
+  assert.equal(jobtechToJob({ ...hit, application_details: { url: 'https://jobb.xamera.se/jobs/8683808-junior-utvecklare-inom-6g-simulering/applications/new?promotion=2291593-arbetsformedlingen' } }).url, 'https://jobb.xamera.se/jobs/8683808-junior-utvecklare-inom-6g-simulering');
+});
+
+test('contrat : étiquettes normalisées en français, jamais coupées au milieu d’un mot', () => {
+  // Libellés réels de JobTech (type – durée – temps de travail) et des ATS.
+  assert.deepEqual(contractTags('Tillsvidareanställning (inkl. eventuell provanställning) – Tills vidare – Heltid'), ['CDI', 'Temps plein']);
+  assert.deepEqual(contractTags('Vanlig anställning – Tills vidare – Heltid'), ['CDI', 'Temps plein']);
+  assert.deepEqual(contractTags('Permanent'), ['CDI']);
+  assert.deepEqual(contractTags('Visstidsanställning'), ['CDD']);
+  assert.deepEqual(contractTags('Tidsbegränsad anställning – 6 månader – upp till 12 månader – Heltid'), ['CDD 6 mois à 12 mois', 'Temps plein']);
+  assert.deepEqual(contractTags('Tidsbegränsad anställning – 12 månader – upp till 2 år – Heltid'), ['CDD 12 mois à 2 ans', 'Temps plein']);
+  assert.deepEqual(contractTags('Vanlig anställning – 6 månader eller längre – Deltid'), ['CDD 6 mois ou plus', 'Temps partiel']);
+  for (const fullTime of ['FullTime', 'FULL_TIME', 'Full-time', 'Heltid']) assert.deepEqual(contractTags(fullTime), ['Temps plein']);
+  assert.deepEqual(contractTags(null), []);
+
+  // Libellé inconnu : gardé, raccourci sur un mot entier.
+  assert.deepEqual(contractTags('Anställningsform enligt överenskommelse med arbetsgivaren'), ['Anställningsform enligt överenskommelse…']);
+  assert.equal(truncateWords('Tillsvidareanställning (inkl. eventuell provanställning)', 40), 'Tillsvidareanställning (inkl. eventuell…');
+  assert.equal(truncateWords('Anticonstitutionnellement long', 10), 'Anticonstitutionnellement…');
+  assert.equal(truncateWords('court', 10), 'court');
+});
+
+test('mail : le bloc « Limite » tient en une ligne par offre, les autres blocs restent détaillés', () => {
+  const detailed = scoreJob(job({ id: 'jobtech:20', title: 'Frontend Engineer', company: 'Legora', description: 'TypeScript, React, Node.js. Texte détaillé.', contractType: 'Tills vidare – Heltid' }));
+  const limit = scoreJob(job({ id: 'jobtech:21', title: 'Systemutvecklare Sparx', company: 'Soros Consulting AB', location: 'Solna', description: 'Texte du bloc limite. Hybrid.', contractType: 'Tills vidare – Heltid' }));
+  assert.equal(detailed.block, 'top');
+  assert.equal(limit.block, 'limite');
+
+  const html = renderMail({ date: new Date(), jobs: [limit, detailed], sources: [], stats, ai: null }).html;
+  const [detailedPart, limitPart] = html.split('Limite (1)') as [string, string];
+
+  assert.match(detailedPart, /Texte détaillé/);
+  assert.ok(detailedPart.includes('>CDI</span>') && detailedPart.includes('>Temps plein</span>'));
+  assert.match(detailedPart, /Score 15 · TypeScript/);
+
+  const row = limitPart.slice(limitPart.indexOf('Systemutvecklare Sparx') - 200, limitPart.indexOf('Détails techniques'));
+  assert.match(row, /<a href="https:\/\/arbetsformedlingen\.se\/platsbanken\/annonser\/jobtech-21"[^>]*>Systemutvecklare Sparx<\/a>/);
+  assert.match(row, /Soros Consulting AB · Solna/);
+  assert.match(row, /score 3/);
+  assert.doesNotMatch(row, /Texte du bloc limite|CDI|hybride|Développeur \(\+2\)/);
+  assert.equal(row.split('<tr>').length - 1, 1, 'une seule ligne de tableau');
 });

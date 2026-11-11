@@ -1,6 +1,7 @@
 import { searchConfig } from '../../config/search.js';
 import { request } from '../http.js';
 import { sourcePolicies } from '../policy.js';
+import { pickAdUrl } from '../url.js';
 import type { FetchContext, Job, JobSource } from '../types.js';
 
 // Documentation : https://jobsearch.api.jobtechdev.se (Swagger). Aucune clé nécessaire.
@@ -12,7 +13,7 @@ interface Labelled {
   label?: string | null;
 }
 
-interface JobtechHit {
+export interface JobtechHit {
   id: string;
   headline?: string;
   webpage_url?: string;
@@ -23,6 +24,8 @@ interface JobtechHit {
   employer?: { name?: string | null };
   employment_type?: Labelled;
   duration?: Labelled;
+  /** Heltid / Deltid. */
+  working_hours_type?: Labelled;
   workplace_address?: { municipality?: string | null; region?: string | null; city?: string | null };
   application_details?: { url?: string | null };
 }
@@ -32,9 +35,9 @@ interface JobtechResponse {
   hits: JobtechHit[];
 }
 
-function toJob(hit: JobtechHit): Job {
+export function toJob(hit: JobtechHit): Job {
   const address = hit.workplace_address;
-  const contract = [hit.employment_type?.label, hit.duration?.label].filter(Boolean).join(' – ');
+  const contract = [hit.employment_type?.label, hit.duration?.label, hit.working_hours_type?.label].filter(Boolean).join(' – ');
   return {
     id: `jobtech:${hit.id}`,
     source: 'jobtech',
@@ -44,8 +47,9 @@ function toJob(hit: JobtechHit): Job {
     company: hit.employer?.name ?? null,
     location: address?.municipality ?? address?.city ?? address?.region ?? 'Stockholms län',
     description: hit.description?.text ?? '',
-    // Le lien de candidature pointe en général vers le site de l'entreprise : on le préfère.
-    url: hit.application_details?.url || hit.webpage_url || `https://arbetsformedlingen.se/platsbanken/annonser/${hit.id}`,
+    // Le lien de candidature mène en général au site de l'entreprise : on le préfère s'il affiche
+    // l'annonce. Si c'est un formulaire ou une liste d'offres, on garde la page Platsbanken.
+    url: pickAdUrl(hit.application_details?.url, hit.webpage_url || `https://arbetsformedlingen.se/platsbanken/annonser/${hit.id}`),
     publishedAt: hit.publication_date ?? null,
     contractType: contract || null,
     experience: hit.experience_required === undefined ? null : hit.experience_required ? 'Expérience demandée' : 'Débutant accepté',

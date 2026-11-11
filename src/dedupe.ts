@@ -1,13 +1,15 @@
 import { searchConfig } from '../config/search.js';
 import { normalizeText } from './score.js';
 import type { Job, SourceName } from './types.js';
+import { canonicalUrl } from './url.js';
 
 /**
  * Dédoublonnage inter-sources.
  *
- * Deux offres sont la même si elles partagent un identifiant (`source:id`, `alsoKnownAs`) ou une
- * empreinte « entreprise normalisée | intitulé normalisé | ville ». On garde la version de la source
- * la mieux placée ci-dessous : description complète et lien vers le site de l'entreprise d'abord.
+ * Deux offres sont la même si elles partagent un identifiant (`source:id`, `alsoKnownAs`), une
+ * empreinte « entreprise normalisée | intitulé normalisé | ville » ou le même lien d'annonce
+ * (URL canonique, sans paramètres de suivi ni suffixe de formulaire). On garde la version de la
+ * source la mieux placée ci-dessous ; à source égale, celle dont la description est la plus longue.
  */
 const SOURCE_PRIORITY: SourceName[] = ['ats', 'jobtech', 'jobtech-links', 'france-travail'];
 
@@ -58,7 +60,8 @@ export function dedupe(jobs: Job[]): { jobs: Job[]; duplicates: number } {
   for (const job of ordered) {
     const print = fingerprint(job);
     const ids = [job.id, ...(job.alsoKnownAs ?? [])];
-    const keys = [...ids, ...(print ? [`fp:${print}`] : [])];
+    const link = canonicalUrl(job.url);
+    const keys = [...ids, ...(print ? [`fp:${print}`] : []), ...(link ? [`url:${link}`] : [])];
 
     const winner = keys.map((key) => byKey.get(key)).find((found) => found !== undefined);
     if (winner) {
