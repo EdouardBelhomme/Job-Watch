@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
+import nodemailer from 'nodemailer';
 import { dedupe, fingerprint } from '../src/dedupe.js';
 import { escapeHtml, excerpt, renderMail, subjectOf } from '../src/mail.js';
 import { scoreJob } from '../src/score.js';
 import { isSeen, loadSeen, saveSeen, seenKeys, updateSeen } from '../src/seen.js';
-import { parseRecipient } from '../src/send.js';
+import { parseRecipient, sendMail } from '../src/send.js';
 import type { Job, SourceReport } from '../src/types.js';
 
 const job = (overrides: Partial<Job>): Job => ({
@@ -135,7 +136,7 @@ test('mail : trois blocs, Bordeaux avant Stockholm, pied technique, contenu éch
     { name: 'jobtech-links', warnings: [], status: 'error', error: 'HTTP 500' },
     { name: 'france-travail', warnings: [], status: 'skipped', skip: { kind: 'pending-access', reason: 'scope non accordé' } },
   ];
-  const mail = renderMail({ date: new Date('2026-11-11T06:00:00Z'), jobs, sources, stats: { ...stats, collected: 228 }, ai: null });
+  const mail = renderMail({ date: new Date('2026-11-11T06:17:00Z'), jobs, sources, stats: { ...stats, collected: 228, alreadySent: 12 }, ai: null });
 
   const order = ['À voir en premier (2)', 'Bordeaux (1)', 'Mirakl', 'Stockholm (1)', 'À regarder (1)', 'Limite (1)', 'Détails techniques'];
   const positions = order.map((marker) => mail.html.indexOf(marker));
@@ -152,6 +153,8 @@ test('mail : trois blocs, Bordeaux avant Stockholm, pied technique, contenu éch
   assert.match(mail.html, /jobtech-links : EN ERREUR — HTTP 500/);
   assert.match(mail.html, /france-travail : en attente d&#39;accès/);
   assert.match(mail.html, /IA : non utilisée/);
+  assert.match(mail.html, /Exécution du 11\/11\/2026 à 07:17 \(heure de Paris\)\./);
+  assert.match(mail.html, /Offres déjà connues écartées : 12\./);
   assert.match(mail.text, /\[Bordeaux\] Développeur full-stack — Mirakl/);
 });
 
@@ -173,4 +176,44 @@ test('envoi : un seul destinataire', () => {
   for (const bad of [undefined, '', 'a@example.com, b@example.com', 'a@example.com;b@example.com', 'pas une adresse']) {
     assert.throws(() => parseRecipient(bad));
   }
+});
+
+const ENV_KEYS = ['GMAIL_USER', 'GMAIL_APP_PASSWORD', 'MAIL_TO'] as const;
+afterEach(() => {
+  for (const key of ENV_KEYS) delete process.env[key];
+});
+
+const outgoing = { subject: '3 offres – 1 Bordeaux, 2 Stockholm – 1 très pertinente', html: '<p>Développeur</p>', text: 'Développeur' };
+
+test('envoi : le message part de GMAIL_USER vers MAIL_TO, par le transport fourni', async () => {
+  Object.assign(process.env, { GMAIL_USER: 'veille@example.com', GMAIL_APP_PASSWORD: 'abcd efgh ijkl mnop', MAIL_TO: 'moi@example.com' });
+  // Transport Nodemailer qui compose le message sans rien envoyer.
+  const transport = nodemailer.createTransport({ jsonTransport: true });
+  const sent: Array<{ message: string }> = [];
+  const result = await sendMail(outgoing, { sendMail: async (message) => sent.push(await transport.sendMail(message)) });
+
+  assert.deepEqual(result, { sent: true });
+  const message = JSON.parse(sent[0]!.message) as { from: { address: string }; to: Array<{ address: string }>; subject: string; html: string; text: string };
+  assert.equal(message.from.address, 'veille@example.com');
+  assert.deepEqual(message.to.map((to) => to.address), ['moi@example.com']);
+  assert.equal(message.subject, outgoing.subject);
+  assert.equal(message.html, outgoing.html);
+  assert.equal(message.text, outgoing.text);
+});
+
+test('envoi : un échec SMTP, des identifiants absents ou plusieurs destinataires donnent sent: false sans rien lever', async () => {
+  const failing = { sendMail: async () => Promise.reject(new Error('Invalid login: 535 Username and Password not accepted')) };
+  let calls = 0;
+  const counting = { sendMail: async () => void calls++ };
+
+  assert.deepEqual(await sendMail(outgoing, counting), { sent: false, reason: 'GMAIL_USER / GMAIL_APP_PASSWORD / MAIL_TO absents' });
+
+  Object.assign(process.env, { GMAIL_USER: 'veille@example.com', GMAIL_APP_PASSWORD: 'secret', MAIL_TO: 'a@example.com, b@example.com' });
+  assert.deepEqual(await sendMail(outgoing, counting), { sent: false, reason: 'MAIL_TO doit contenir une seule adresse mail' });
+  assert.equal(calls, 0);
+
+  process.env.MAIL_TO = 'moi@example.com';
+  const failed = await sendMail(outgoing, failing);
+  assert.equal(failed.sent, false);
+  assert.match(failed.sent ? '' : failed.reason, /535/);
 });

@@ -113,16 +113,18 @@ function blocksHtml(jobs: ScoredJob[]): string {
 
 function footerLines(input: MailInput): string[] {
   const { stats } = input;
-  const lines: string[] = [];
+  const when = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'short', timeStyle: 'short', timeZone: 'Europe/Paris' }).format(input.date);
+  const lines: string[] = [`Exécution du ${when.replace(' ', ' à ')} (heure de Paris).`];
   for (const source of input.sources) {
     lines.push(`${source.name} : ${describeSource(source)}`);
     if (source.apiCalls && source.status !== 'skipped') lines.push(`  appels ${source.name} : ${source.apiCalls.used} / ${source.apiCalls.max}`);
     for (const warning of source.warnings) lines.push(`  ⚠ ${warning}`);
   }
   lines.push(
-    `${stats.collected} offres collectées, ${stats.duplicates} doublons fusionnés, ${stats.alreadySent} déjà envoyées, ` +
+    `${stats.collected} offres collectées, ${stats.duplicates} doublons fusionnés, ` +
       `${stats.excluded} exclues sur l'intitulé, ${stats.ineligible} sans stack ni intitulé de développeur, ${stats.belowThreshold} sous le seuil.`,
   );
+  lines.push(`Offres déjà connues écartées : ${stats.alreadySent}.`);
   lines.push(`Seuils : à voir en premier ≥ ${thresholds.top}, à regarder ≥ ${thresholds.aRegarder}, limite ≥ ${thresholds.limite}.`);
   lines.push(input.ai ? `IA : ${input.ai}.` : 'IA : non utilisée, score par mots-clés et extrait de la description.');
   return lines;

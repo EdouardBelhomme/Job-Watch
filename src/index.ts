@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { thresholds } from '../config/scoring.js';
 import { searchConfig } from '../config/search.js';
 import { dedupe } from './dedupe.js';
@@ -19,6 +19,8 @@ const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
 /** `--dry-run` : le mail est écrit dans ce fichier, rien n'est envoyé et seen.json n'est pas modifié. */
 const DRY_RUN = process.argv.includes('--dry-run');
 const DRY_RUN_FILE = 'out/mail.html';
+/** `--send-test` : le mail du jour est envoyé pour contrôler son rendu, seen.json n'est pas modifié. */
+const SEND_TEST = process.argv.includes('--send-test');
 
 async function collect(): Promise<{ jobs: Job[]; reports: SourceReport[] }> {
   const ctx = { lookbackDays: searchConfig.lookbackDays };
@@ -64,6 +66,8 @@ function printJobs(kept: ScoredJob[]) {
 }
 
 async function main() {
+  if (DRY_RUN && SEND_TEST) throw new Error('--dry-run et --send-test ne se combinent pas');
+
   const { jobs: collected, reports } = await collect();
 
   const { jobs: unique, duplicates } = dedupe(collected);
@@ -115,6 +119,17 @@ async function main() {
     return;
   }
 
+  if (SEND_TEST) {
+    const result = await sendMail({ ...mail, subject: `[TEST] ${mail.subject}` });
+    if (result.sent) {
+      console.log("Envoi de test : mail envoyé, seen.json n'est pas modifié.");
+    } else {
+      console.error(`Envoi de test en échec : ${result.reason}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
   // Rien de neuf et aucune source en erreur : pas de mail vide.
   if (kept.length === 0 && !reports.some((report) => report.status === 'error')) {
     console.log('Aucune nouvelle offre retenue : pas de mail envoyé.');
@@ -124,12 +139,14 @@ async function main() {
   const result = await sendMail(mail);
   if (!result.sent) {
     // seen.json n'est mis à jour que si le mail est parti : ces offres seront reproposées.
-    console.warn(`Mail non envoyé : ${result.reason}. seen.json n'est pas modifié.`);
-    if (result.configured) process.exitCode = 1;
+    console.error(`Mail non envoyé : ${result.reason}. seen.json n'est pas modifié.`);
+    process.exitCode = 1;
     return;
   }
   await saveSeen(updateSeen(seen, kept, now));
   console.log(`Mail envoyé, ${kept.length} offres ajoutées à seen.json.`);
+  // Signal lu par le workflow : l'étape qui commite seen.json ne tourne que si le mail est parti.
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'mail_sent=true\n');
 }
 
 main().catch((err) => {

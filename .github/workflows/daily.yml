@@ -34,18 +34,22 @@ jobs:
       - run: npm test
 
       - name: Lancer la veille
+        id: veille
         run: npm start
         env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
           # Inutilisés tant que franceTravail.enabled vaut false dans config/search.ts.
           FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
           FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
-          # Soirées suivantes (GMAIL_* servira à l'envoi du mail et à la lecture des alertes en IMAP) :
-          # GMAIL_USER: ${{ secrets.GMAIL_USER }}
-          # GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          # MAIL_TO: ${{ secrets.MAIL_TO }}
+          # Étape Gemini, à venir :
           # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
+      # Seulement si le mail est parti : src/index.ts n'écrit `mail_sent=true` qu'après un envoi
+      # réussi et la mise à jour de seen.json. Un envoi en échec fait aussi échouer l'étape précédente.
       - name: Commiter l'historique
+        if: success() && steps.veille.outputs.mail_sent == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -53,6 +57,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "seen.json inchangé"
           else
-            git commit -m "chore: mise à jour de seen.json"
+            git commit -m "chore: update seen.json"
             git push
           fi
