@@ -32,6 +32,7 @@ export function scoreJob(job: Job): ScoredJob {
 
   let score = 0;
   const reasons: string[] = [];
+  const tags: string[] = [];
   for (const rule of fired) {
     // Un intitulé senior l'emporte sur un « junior » trouvé seulement dans la description.
     if (rule.role === 'junior' && seniorTitle && !rule.pattern.test(title)) {
@@ -39,7 +40,8 @@ export function scoreJob(job: Job): ScoredJob {
       continue;
     }
     score += rule.weight;
-    reasons.push(`${rule.label} (${rule.weight > 0 ? '+' : ''}${rule.weight})`);
+    reasons.push(rule.weight === 0 ? rule.label : `${rule.label} (${rule.weight > 0 ? '+' : ''}${rule.weight})`);
+    if (rule.tag) tags.push(rule.tag);
   }
 
   if ((seniorTitle || otherTechTitle) && score > CAPPED_SCORE) {
@@ -51,5 +53,5 @@ export function scoreJob(job: Job): ScoredJob {
   const flags = flagRules.filter((f) => f.pattern.test(full)).map((f) => f.flag);
   const block = excluded || !eligible ? null : blockOf(score);
 
-  return { ...job, score, reasons, flags, excluded, eligible, block };
+  return { ...job, score, reasons, tags, flags, excluded, eligible, block };
 }

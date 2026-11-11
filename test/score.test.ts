@@ -110,3 +110,32 @@ test('5. un intitulé centré sur une autre techno plafonne au bloc « Limite »
   // Sans techno étrangère dans l'intitulé, pas de plafond.
   assert.equal(score('Frontend Engineer', stack).block, 'top');
 });
+
+test('6. « engineer » ou « ingenjör » avec un signal junior dans l’intitulé rend l’offre éligible', () => {
+  // AI-Native CI/CD Engineer | Early Career Program, Ericsson : écartée faute d'intitulé de développeur.
+  const early = score('AI-Native CI/CD Engineer | Early Career Program', 'Join our early career program.', 'Ericsson AB');
+  assert.match(labels(early), /Ingénieur junior \(intitulé\)/);
+  assert.match(labels(early), /Junior \/ débutant accepté \(\+4\)/);
+  assert.equal(early.eligible, true);
+  assert.equal(early.block, 'limite');
+
+  assert.equal(score('Nyexaminerad mjukvaruingenjör').eligible, true);
+  assert.equal(score('Graduate Engineer').eligible, true);
+  // Sans signal junior dans l'intitulé, « engineer » ne suffit pas, même si la description dit « junior ».
+  assert.equal(score('Cloud Engineer till GS1 Sweden', 'Junior eller senior, alla är välkomna.').eligible, false);
+  // Un signal junior sans « engineer » ne suffit pas non plus.
+  assert.equal(score('Junior 1st line support till vår kund!').eligible, false);
+});
+
+test('7. PL/SQL et SQL dans l’intitulé comptent comme une autre techno', () => {
+  // Backend Utvecklare PL/SQL, Trav och Galopp : arrivait dans « À regarder » avec 5 points.
+  const plsql = score('Backend Utvecklare PL/SQL', '', 'Aktiebolaget Trav och Galopp');
+  assert.match(labels(plsql), /Poste centré autre techno \(-5\)/);
+  assert.equal(plsql.block, null);
+
+  const stack = 'TypeScript, React, Node.js, Next.js, JavaScript.';
+  assert.equal(score('Backend Utvecklare PL/SQL', stack).block, 'limite');
+  assert.equal(score('SQL Developer', stack).block, 'limite');
+  // MySQL ou PostgreSQL cités dans un intitulé ne déclenchent pas la règle.
+  assert.doesNotMatch(labels(score('Backend Developer (Node.js, PostgreSQL)', stack)), /autre techno/);
+});

@@ -27,6 +27,8 @@ export interface Rule {
   /** 'title' : intitulé seul. 'any' : intitulé + description. */
   scope: 'title' | 'any';
   role?: RuleRole;
+  /** Étiquette affichée dans le mail quand la règle s'applique (stack, niveau). */
+  tag?: string;
 }
 
 export interface FlagRule {
@@ -52,12 +54,12 @@ const techInTitle = (names: string) => new RegExp(String.raw`\b(${names})(utveck
 
 export const rules: Rule[] = [
   // --- Stack principale (règles d'entrée) ---
-  { label: 'TypeScript', pattern: /\btypescript\b/, weight: 4, scope: 'any', role: 'entry' },
-  { label: 'React', pattern: /\breact(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
-  { label: 'Node.js', pattern: /\bnode(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
-  { label: 'Next.js', pattern: /\bnext\.?js\b/, weight: 2, scope: 'any', role: 'entry' },
-  { label: 'JavaScript', pattern: /\bjavascript\b/, weight: 2, scope: 'any', role: 'entry' },
-  { label: 'NestJS / Express', pattern: /\b(nest\.?js|express(\.js)?)\b/, weight: 1, scope: 'any' },
+  { label: 'TypeScript', tag: 'TypeScript', pattern: /\btypescript\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'React', tag: 'React', pattern: /\breact(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'Node.js', tag: 'Node.js', pattern: /\bnode(\.?js)?\b/, weight: 4, scope: 'any', role: 'entry' },
+  { label: 'Next.js', tag: 'Next.js', pattern: /\bnext\.?js\b/, weight: 2, scope: 'any', role: 'entry' },
+  { label: 'JavaScript', tag: 'JavaScript', pattern: /\bjavascript\b/, weight: 2, scope: 'any', role: 'entry' },
+  { label: 'NestJS / Express', tag: 'NestJS / Express', pattern: /\b(nest\.?js|express(\.js)?)\b/, weight: 1, scope: 'any' },
 
   // --- Intitulé de développeur (règles d'entrée) ---
   { label: 'Full-stack', pattern: /full[\s-]?stack/, weight: 4, scope: 'title', role: 'entry' },
@@ -71,12 +73,22 @@ export const rules: Rule[] = [
     scope: 'title',
     role: 'entry',
   },
+  {
+    // « Engineer » seul n'est pas un intitulé de développeur ; avec un signal junior explicite dans
+    // l'intitulé, l'offre devient éligible (« AI-Native CI/CD Engineer | Early Career Program »).
+    label: 'Ingénieur junior (intitulé)',
+    pattern: /^(?=.*(engineer|ingenjor))(?=.*\b(junior|entry[\s-]level|early[\s-]career|graduate|trainee|nyexaminerad)\b)/,
+    weight: 0,
+    scope: 'title',
+    role: 'entry',
+  },
   { label: 'Web', pattern: /\bweb\b/, weight: 1, scope: 'title' },
 
   // --- Niveau ---
   {
     label: 'Junior / débutant accepté',
-    pattern: /\b(junior|debutant|jeune diplome|premier emploi|first job|entry[\s-]level|graduate|new grad|nyexaminerad|nyexad|trainee)\b/,
+    tag: 'junior',
+    pattern: /\b(junior|debutant|jeune diplome|premier emploi|first job|entry[\s-]level|early[\s-]career|graduate|new grad|nyexaminerad|nyexad|trainee)\b/,
     weight: 4,
     scope: 'any',
     role: 'junior',
@@ -122,9 +134,10 @@ export const rules: Rule[] = [
   { label: 'Poste centré Django / Python', pattern: techInTitle('django|python'), weight: -5, scope: 'title', role: 'other-tech-title' },
   { label: 'Poste centré Swift / iOS', pattern: techInTitle('swift|ios'), weight: -5, scope: 'title', role: 'other-tech-title' },
   {
+    // « sql » en mot entier couvre aussi PL/SQL et T-SQL, mais pas MySQL ni PostgreSQL.
     label: 'Poste centré autre techno',
     pattern: new RegExp(
-      `${techInTitle('java|php|symfony|laravel|dotnet|cobol|sap|salesforce|android|kotlin|ruby|golang|rust|embarque|embedded|data engineer|data scientist|devops|sre|qa|testeur|testare').source}|\\.net\\b|\\bc(#|\\+\\+)`,
+      `${techInTitle('java|php|symfony|laravel|dotnet|cobol|sap|salesforce|android|kotlin|ruby|golang|rust|sql|embarque|embedded|data engineer|data scientist|devops|sre|qa|testeur|testare').source}|\\.net\\b|\\bc(#|\\+\\+)`,
     ),
     weight: -5,
     scope: 'title',

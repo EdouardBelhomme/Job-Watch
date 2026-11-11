@@ -47,6 +47,13 @@ export interface SourceSkip {
   reason: string;
 }
 
+/** État d'une source pour une exécution : résumé en console et pied du mail. */
+export type SourceReport = {
+  name: SourceName;
+  warnings: string[];
+  apiCalls?: { used: number; max: number };
+} & ({ status: 'ok'; jobs: number } | { status: 'skipped'; skip: SourceSkip } | { status: 'error'; error: string });
+
 export interface JobSource {
   name: SourceName;
   /** Non nul si la source ne doit pas être appelée pour cette exécution. Ne fait aucun appel réseau. */
@@ -66,6 +73,10 @@ export interface ScoredJob extends Job {
   score: number;
   /** Libellés des règles déclenchées, affichés dans le mail pour comprendre le score. */
   reasons: string[];
+  /** Étiquettes de stack et de niveau des règles appliquées (« TypeScript », « junior »…). */
+  tags: string[];
+  /** Résumé en deux phrases en français, rempli par l'étage IA. Sans lui, le mail montre un extrait. */
+  summary?: string;
   /** Étiquettes d'information (« suédois requis », « télétravail complet »…). */
   flags: string[];
   /** Intitulé hors sujet (commercial, stage, alternance…). */

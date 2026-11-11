@@ -1,0 +1,178 @@
+import { thresholds } from '../config/scoring.js';
+import { describeSource, type RunStats } from './report.js';
+import type { Area, Block, ScoredJob, SourceReport } from './types.js';
+
+export interface MailInput {
+  date: Date;
+  /** Offres retenues et jamais envoyées. */
+  jobs: ScoredJob[];
+  sources: SourceReport[];
+  stats: RunStats;
+  /** Modèle d'IA utilisé, ou null quand le mail repose sur le score par mots-clés. */
+  ai: string | null;
+}
+
+export interface OutgoingMail {
+  subject: string;
+  html: string;
+  text: string;
+}
+
+const BLOCKS: Array<{ block: Block; title: string; color: string }> = [
+  { block: 'top', title: 'À voir en premier', color: '#15803d' },
+  { block: 'aRegarder', title: 'À regarder', color: '#1d4ed8' },
+  { block: 'limite', title: 'Limite', color: '#6b7280' },
+];
+
+const AREAS: Array<{ area: Area; title: string }> = [
+  { area: 'bordeaux', title: 'Bordeaux' },
+  { area: 'stockholm', title: 'Stockholm' },
+];
+
+const WARNING_FLAGS = new Set(['suédois requis', 'télétravail complet']);
+const EXCERPT_LENGTH = 260;
+const FONT = 'font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif';
+
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+}
+
+const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
+
+/** Début de la description, coupé sur un mot. Sert de repli tant que l'IA n'a pas résumé l'offre. */
+export function excerpt(description: string, max = EXCERPT_LENGTH): string {
+  const text = description.replace(/\s+/g, ' ').trim();
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(' '), max - 40)).trimEnd()}…`;
+}
+
+export function subjectOf(jobs: ScoredJob[]): string {
+  const inArea = (area: Area) => jobs.filter((job) => job.area === area).length;
+  const top = jobs.filter((job) => job.block === 'top').length;
+  return [
+    plural(jobs.length, 'offre', 'offres'),
+    `${inArea('bordeaux')} Bordeaux, ${inArea('stockholm')} Stockholm`,
+    plural(top, 'très pertinente', 'très pertinentes'),
+  ].join(' – ');
+}
+
+function tagHtml(label: string, background: string, color: string): string {
+  return `<span style="display:inline-block;margin:0 4px 4px 0;padding:1px 7px;border-radius:9px;background:${background};color:${color};font-size:12px;white-space:nowrap">${escapeHtml(label)}</span>`;
+}
+
+function tagsOf(job: ScoredJob): string {
+  const tags = job.tags.map((tag) => tagHtml(tag, '#dbeafe', '#1e3a8a'));
+  if (job.contractType) tags.push(tagHtml(excerpt(job.contractType, 40), '#f3f4f6', '#374151'));
+  if (job.salary) tags.push(tagHtml(excerpt(job.salary, 60), '#dcfce7', '#14532d'));
+  for (const flag of job.flags) {
+    tags.push(WARNING_FLAGS.has(flag) ? tagHtml(flag, '#ffedd5', '#9a3412') : tagHtml(flag, '#f3f4f6', '#374151'));
+  }
+  return tags.join('');
+}
+
+function jobHtml(job: ScoredJob): string {
+  // Seuls les liens http(s) deviennent cliquables.
+  const title = /^https?:\/\//i.test(job.url)
+    ? `<a href="${escapeHtml(job.url)}" style="color:#1d4ed8;text-decoration:none;font-size:16px;font-weight:600">${escapeHtml(job.title)}</a>`
+    : `<span style="font-size:16px;font-weight:600">${escapeHtml(job.title)}</span>`;
+  const summary = job.summary
+    ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.summary)}</div>`
+    : job.description.trim()
+      ? `<div style="margin-top:4px;color:#4b5563;font-size:14px;line-height:1.4;font-style:italic">${escapeHtml(excerpt(job.description))}</div>`
+      : '';
+  const tags = tagsOf(job);
+  return `<tr><td style="padding:12px 0;border-bottom:1px solid #e5e7eb">
+${title}
+<div style="margin-top:2px;color:#374151;font-size:14px">${escapeHtml(job.company ?? 'Entreprise non précisée')} · ${escapeHtml(excerpt(job.location, 60))}</div>
+${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}
+${summary}
+<div style="margin-top:6px;color:#6b7280;font-size:12px">Score ${job.score} · ${escapeHtml(job.reasons.join(', '))} · via ${escapeHtml(job.source)}</div>
+</td></tr>`;
+}
+
+function blocksHtml(jobs: ScoredJob[]): string {
+  const sections: string[] = [];
+  for (const { block, title, color } of BLOCKS) {
+    const inBlock = jobs.filter((job) => job.block === block).sort((a, b) => b.score - a.score);
+    if (inBlock.length === 0) continue;
+    sections.push(
+      `<tr><td style="padding:24px 0 4px"><div style="font-size:19px;font-weight:700;color:${color};border-bottom:2px solid ${color};padding-bottom:4px">${title} (${inBlock.length})</div></td></tr>`,
+    );
+    for (const { area, title: areaTitle } of AREAS) {
+      const inArea = inBlock.filter((job) => job.area === area);
+      if (inArea.length === 0) continue;
+      sections.push(
+        `<tr><td style="padding:12px 0 0;font-size:13px;font-weight:700;color:#374151;text-transform:uppercase;letter-spacing:.04em">${areaTitle} (${inArea.length})</td></tr>`,
+      );
+      sections.push(...inArea.map(jobHtml));
+    }
+  }
+  return sections.join('\n');
+}
+
+function footerLines(input: MailInput): string[] {
+  const { stats } = input;
+  const lines: string[] = [];
+  for (const source of input.sources) {
+    lines.push(`${source.name} : ${describeSource(source)}`);
+    if (source.apiCalls && source.status !== 'skipped') lines.push(`  appels ${source.name} : ${source.apiCalls.used} / ${source.apiCalls.max}`);
+    for (const warning of source.warnings) lines.push(`  ⚠ ${warning}`);
+  }
+  lines.push(
+    `${stats.collected} offres collectées, ${stats.duplicates} doublons fusionnés, ${stats.alreadySent} déjà envoyées, ` +
+      `${stats.excluded} exclues sur l'intitulé, ${stats.ineligible} sans stack ni intitulé de développeur, ${stats.belowThreshold} sous le seuil.`,
+  );
+  lines.push(`Seuils : à voir en premier ≥ ${thresholds.top}, à regarder ≥ ${thresholds.aRegarder}, limite ≥ ${thresholds.limite}.`);
+  lines.push(input.ai ? `IA : ${input.ai}.` : 'IA : non utilisée, score par mots-clés et extrait de la description.');
+  return lines;
+}
+
+function textOf(input: MailInput, subject: string): string {
+  const lines = [subject, ''];
+  for (const { block, title } of BLOCKS) {
+    const inBlock = input.jobs.filter((job) => job.block === block).sort((a, b) => b.score - a.score);
+    if (inBlock.length === 0) continue;
+    lines.push(`== ${title} (${inBlock.length}) ==`);
+    for (const { area, title: areaTitle } of AREAS) {
+      for (const job of inBlock.filter((j) => j.area === area)) {
+        lines.push(`[${areaTitle}] ${job.title} — ${job.company ?? '?'} (${job.location}) · score ${job.score}`, `  ${job.url}`);
+      }
+    }
+    lines.push('');
+  }
+  return [...lines, '--', ...footerLines(input)].join('\n');
+}
+
+export function renderMail(input: MailInput): OutgoingMail {
+  const subject = subjectOf(input.jobs);
+  const day = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'full', timeZone: 'Europe/Paris' }).format(input.date);
+  const body = input.jobs.length > 0 ? blocksHtml(input.jobs) : `<tr><td style="padding:24px 0;color:#374151">Aucune nouvelle offre retenue aujourd'hui.</td></tr>`;
+  const footer = footerLines(input)
+    .map((line) => `<div${line.startsWith('  ') ? ' style="padding-left:14px"' : ''}>${escapeHtml(line.trim())}</div>`)
+    .join('\n');
+
+  const html = `<!doctype html>
+<html lang="fr">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(subject)}</title></head>
+<body style="margin:0;padding:0;background:#f3f4f6">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f3f4f6"><tr><td align="center" style="padding:16px 8px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:680px;background:#ffffff;border-radius:8px;${FONT};color:#111827"><tr><td style="padding:20px 24px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+<tr><td>
+<div style="font-size:22px;font-weight:700">${escapeHtml(subject)}</div>
+<div style="margin-top:2px;color:#6b7280;font-size:13px">Veille du ${escapeHtml(day)}</div>
+</td></tr>
+${body}
+<tr><td style="padding:24px 0 0;color:#6b7280;font-size:12px;line-height:1.5">
+<div style="font-weight:700;margin-bottom:4px">Détails techniques</div>
+${footer}
+</td></tr>
+</table>
+</td></tr></table>
+</td></tr></table>
+</body>
+</html>
+`;
+  return { subject, html, text: textOf(input, subject) };
+}
