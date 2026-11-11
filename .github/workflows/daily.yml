@@ -1,0 +1,58 @@
+name: Veille quotidienne
+
+on:
+  schedule:
+    # 05:17 UTC = 06:17 à Paris/Stockholm en hiver, 07:17 en été.
+    # Minute décalée volontairement : les débuts d'heure sont les plus chargés chez GitHub.
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+# Nécessaire pour que le workflow puisse commiter data/seen.json.
+permissions:
+  contents: write
+
+# Jamais deux exécutions en parallèle : elles se disputeraient seen.json.
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Passer à `npm ci` (+ `cache: npm` ci-dessus) une fois package-lock.json commité.
+      - run: npm install
+
+      # Garde-fous : pas d'offre France Travail vers l'IA, budget d'appels respecté.
+      - run: npm test
+
+      - name: Lancer la veille
+        run: npm start
+        env:
+          # Inutilisés tant que franceTravail.enabled vaut false dans config/search.ts.
+          FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
+          FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
+          # Soirées suivantes (GMAIL_* servira à l'envoi du mail et à la lecture des alertes en IMAP) :
+          # GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          # GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          # MAIL_TO: ${{ secrets.MAIL_TO }}
+          # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Commiter l'historique
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/seen.json
+          if git diff --cached --quiet; then
+            echo "seen.json inchangé"
+          else
+            git commit -m "chore: mise à jour de seen.json"
+            git push
+          fi

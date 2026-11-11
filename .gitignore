@@ -1,0 +1,6 @@
+node_modules/
+.env
+dist/
+CLAUDE.md
+# Mails d'exemple bruts (adresses et liens personnels) : jamais commités.
+test/fixtures/mail/raw/

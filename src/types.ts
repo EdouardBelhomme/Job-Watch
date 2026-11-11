@@ -1,0 +1,69 @@
+export type SourceName = 'france-travail' | 'jobtech' | 'jobtech-links' | 'ats';
+
+export type Area = 'bordeaux' | 'stockholm';
+
+/** Format commun à toutes les sources. Tout ce qui suit le pipeline ne connaît que ce type. */
+export interface Job {
+  /** Identifiant stable et unique : `${source}:${sourceId}`. */
+  id: string;
+  source: SourceName;
+  sourceId: string;
+  /**
+   * Identifiants (`source:id`) de la même annonce dans d'autres sources, quand la source les connaît.
+   * L'orchestrateur ne garde qu'un exemplaire : celui de la source listée en premier.
+   */
+  alsoKnownAs?: string[];
+  area: Area;
+  title: string;
+  company: string | null;
+  /** Libellé lisible de la localisation, tel que fourni par la source. */
+  location: string;
+  /** Texte brut de l'annonce (sans HTML). */
+  description: string;
+  /** Lien vers la fiche de poste (site de l'entreprise si disponible, sinon la plateforme). */
+  url: string;
+  /** Date de publication ISO 8601, ou null si inconnue. */
+  publishedAt: string | null;
+  /** Libellé du contrat tel que fourni (« CDI », « Tills vidare »…). */
+  contractType: string | null;
+  /** Libellé d'expérience tel que fourni, ou null. */
+  experience: string | null;
+  salary: string | null;
+  /**
+   * L'offre peut-elle être transmise à un modèle d'IA ? Renseigné par la source à partir de
+   * src/policy.ts (false pour France Travail). Vérifié par src/llm.ts avant tout envoi.
+   */
+  llmAllowed: boolean;
+}
+
+export interface FetchContext {
+  /** Nombre de jours à remonter. Le recouvrement entre deux exécutions est absorbé par seen.json. */
+  lookbackDays: number;
+}
+
+/** Source volontairement non interrogée : ce n'est pas une erreur. */
+export interface SourceSkip {
+  kind: 'pending-access' | 'not-configured';
+  reason: string;
+}
+
+export interface JobSource {
+  name: SourceName;
+  /** Non nul si la source ne doit pas être appelée pour cette exécution. Ne fait aucun appel réseau. */
+  skip?(): SourceSkip | null;
+  /** Appels d'API consommés par la dernière exécution, pour les sources à quota. */
+  apiCalls?(): { used: number; max: number };
+  /** Anomalies partielles de la dernière exécution (entreprise injoignable, format non reconnu…), à afficher dans le résumé. */
+  warnings?(): string[];
+  /** Doit lever une erreur en cas d'échec : l'orchestrateur isole chaque source avec Promise.allSettled. */
+  fetchJobs(ctx: FetchContext): Promise<Job[]>;
+}
+
+export interface ScoredJob extends Job {
+  score: number;
+  /** Libellés des règles déclenchées, affichés dans le mail pour comprendre le score. */
+  reasons: string[];
+  /** Étiquettes d'information (« suédois requis », « télétravail complet »…). */
+  flags: string[];
+  excluded: boolean;
+}
