@@ -4,7 +4,7 @@ on:
   schedule:
     # 08:00 heure de Paris (et de Stockholm), été comme hiver.
     # À la minute 00, GitHub peut lancer l'exécution avec un peu de retard.
-    - cron: '0 8 * * *'
+    - cron: '35 14 * * *'
       timezone: 'Europe/Paris'
   workflow_dispatch:
 
