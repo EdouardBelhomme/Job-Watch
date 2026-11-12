@@ -23,7 +23,7 @@ export interface AssessResult {
 const chunk = <T>(items: readonly T[], size: number): T[][] => Array.from({ length: Math.ceil(items.length / size) }, (_, i) => items.slice(i * size, (i + 1) * size));
 
 /**
- * Envoie les offres au modèle principal, puis au repli, puis laisse le reste sur les mots-clés.
+ * Envoie les offres à la chaîne de modèles, lot par lot, puis laisse le reste sur les mots-clés.
  * Ne lève jamais d'erreur à cause de l'IA : le mail part toujours.
  */
 export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOptions): Promise<AssessResult> {
@@ -55,67 +55,94 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
     return null;
   };
 
-  let pending: LlmSafeJob<ScoredJob>[] = eligible;
-  for (const model of config.models) {
-    if (pending.length === 0) break;
-    pending = await runModel(model, pending);
-  }
+  /** Modèles inutilisables pour toute l'exécution (quota du jour épuisé, clé refusée, requête rejetée). */
+  const disabled = new Set<string>();
+  /** Prochain instant où chaque modèle peut être appelé sans dépasser ses limites par minute. */
+  const nextAllowedAt = new Map<string, number>();
+  let stopped = false;
+
+  await assessWith(0, eligible);
   return finish();
 
-  /** Traite les offres avec un modèle. Renvoie celles à confier au modèle suivant (modèle indisponible). */
-  async function runModel(model: AiModelConfig, toAssess: LlmSafeJob<ScoredJob>[]): Promise<LlmSafeJob<ScoredJob>[]> {
-    const batches = chunk(toAssess, model.batchSize);
-    let nextAllowedAt = 0;
+  /**
+   * Confie des offres au modèle `index` de la chaîne, par lots à sa taille. Un lot que ce modèle
+   * ne peut pas traiter (429, 503, délai) descend seul au modèle suivant : le lot d'après repart
+   * du modèle courant. Au bout de la chaîne, les offres restent sur les mots-clés.
+   */
+  async function assessWith(index: number, toAssess: LlmSafeJob<ScoredJob>[]): Promise<void> {
+    const model = config.models[index];
+    if (!model) return;
+    if (disabled.has(model.id)) return assessWith(index + 1, toAssess);
 
-    for (let b = 0; b < batches.length; b++) {
-      const batch = batches[b]!;
-      const rest = () => batches.slice(b).flat();
-
-      for (let attempt = 0; ; attempt++) {
-        const stop = outOfBudget();
-        if (stop) {
-          report.notes.push(`${stop}, ${rest().length} offres sur les mots-clés`);
-          return [];
-        }
-        // Respect des limites par minute du niveau gratuit (requêtes et jetons).
-        if (now() < nextAllowedAt) await sleep(nextAllowedAt - now());
-
-        // Second verrou, au plus près de l'envoi.
-        assertLlmAllowed(batch);
-        const prompt = buildBatchPrompt(batch, model.maxDescriptionChars);
-        const startedAt = now();
-        report.requests++;
-        const result = await client.generate({ model: model.id, system: prompt.system, input: prompt.input, thinkingLevel: model.thinkingLevel, timeoutMs: config.requestTimeoutMs });
-
-        if (result.ok) {
-          // Estimation à 3 caractères par jeton quand l'API ne renvoie pas le compte.
-          const tokens = result.totalTokens ?? Math.ceil((prompt.system.length + prompt.input.length) / 3);
-          const pause = Math.max(60_000 / model.requestsPerMinute, (tokens / model.tokensPerMinute) * 60_000);
-          nextAllowedAt = startedAt + pause;
-
-          const { valid, rejected } = parseAssessments(result.text, [...prompt.ids.keys()], model.id);
-          for (const [shortId, assessment] of valid) assessments.set(prompt.ids.get(shortId)!, assessment);
-          report.byModel[model.id] = (report.byModel[model.id] ?? 0) + valid.size;
-          // Une réponse hors schéma ou incohérente laisse les offres concernées sur les mots-clés, sans nouvel essai.
-          if (rejected.length > 0) report.notes.push(`${model.id} : ${rejected.length} réponse(s) écartée(s) (${[...new Set(rejected.map((r) => r.replace(/^o\d+ : /, '')))].join(', ')})`);
-          break;
-        }
-
-        if (result.kind === 'batch') {
-          report.notes.push(`${model.id} : ${result.reason}, ${batch.length} offres sur les mots-clés`);
-          break;
-        }
-        if (result.kind === 'retry' && attempt < config.retries) {
-          const wait = Math.min(result.retryAfterMs ?? 5_000 * 2 ** attempt, config.maxRetryWaitMs);
-          report.notes.push(`${model.id} : ${result.reason}, nouvel essai après ${Math.round(wait / 1000)} s`);
-          await sleep(wait);
-          continue;
-        }
-        report.notes.push(`${model.id} : ${result.reason}, modèle abandonné pour cette exécution`);
-        return rest();
-      }
+    for (const batch of chunk(toAssess, model.batchSize)) {
+      if (stopped) return;
+      const handled = disabled.has(model.id) ? false : await callModel(model, batch, index === config.models.length - 1);
+      if (!handled && !stopped) await assessWith(index + 1, batch);
     }
-    return [];
+  }
+
+  /** Un lot sur un modèle. Renvoie false si le lot doit descendre au modèle suivant. */
+  async function callModel(model: AiModelConfig, batch: LlmSafeJob<ScoredJob>[], isLast: boolean): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      const stop = outOfBudget();
+      if (stop) {
+        if (!stopped) report.notes.push(`${stop} : le reste des offres reste sur les mots-clés`);
+        stopped = true;
+        return false;
+      }
+      // Respect des limites par minute du niveau gratuit (requêtes et jetons).
+      const allowedAt = nextAllowedAt.get(model.id) ?? 0;
+      if (now() < allowedAt) await sleep(allowedAt - now());
+
+      // Second verrou, au plus près de l'envoi.
+      assertLlmAllowed(batch);
+      const prompt = buildBatchPrompt(batch, model.maxDescriptionChars);
+      // Estimation à 3 caractères par jeton, remplacée par le compte de l'API quand elle répond.
+      const estimatedTokens = Math.ceil((prompt.system.length + prompt.input.length) / 3);
+      const startedAt = now();
+      report.requests++;
+      const result = await client.generate({
+        model: model.id,
+        system: prompt.system,
+        input: prompt.input,
+        thinkingLevel: model.thinkingLevel,
+        temperature: model.temperature,
+        timeoutMs: config.requestTimeoutMs,
+      });
+
+      const tokens = (result.ok ? result.totalTokens : null) ?? estimatedTokens;
+      const pause = Math.max(60_000 / model.requestsPerMinute, (tokens / model.tokensPerMinute) * 60_000) / config.rateLimitMargin;
+      nextAllowedAt.set(model.id, startedAt + pause);
+
+      if (result.ok) {
+        const { valid, rejected } = parseAssessments(result.text, [...prompt.ids.keys()], model.id);
+        for (const [shortId, assessment] of valid) assessments.set(prompt.ids.get(shortId)!, assessment);
+        report.byModel[model.id] = (report.byModel[model.id] ?? 0) + valid.size;
+        // Une réponse hors schéma ou incohérente laisse les offres concernées sur les mots-clés, sans nouvel essai.
+        if (rejected.length > 0) report.notes.push(`${model.id} : ${rejected.length} réponse(s) écartée(s) (${[...new Set(rejected.map((r) => r.replace(/^o\d+ : /, '')))].join(', ')})`);
+        return true;
+      }
+
+      if (result.kind === 'batch') {
+        report.notes.push(`${model.id} : ${result.reason}, ${batch.length} offres sur les mots-clés`);
+        return true;
+      }
+      if (result.kind === 'model') {
+        disabled.add(model.id);
+        report.notes.push(`${model.id} : ${result.reason}, modèle écarté pour cette exécution`);
+        return false;
+      }
+      // Surcharge ou limite par minute. S'il reste un modèle, le lot y descend tout de suite ;
+      // sinon on attend ce que demande l'API et on retente.
+      if (isLast && attempt < config.lastModelRetries) {
+        const wait = Math.min(result.retryAfterMs ?? 5_000 * 2 ** attempt, config.maxRetryWaitMs);
+        report.notes.push(`${model.id} : ${result.reason}, nouvel essai après ${Math.round(wait / 1000)} s`);
+        await sleep(wait);
+        continue;
+      }
+      report.notes.push(`${model.id} : ${result.reason}, lot de ${batch.length} offres ${isLast ? 'laissé sur les mots-clés' : 'confié au modèle suivant'}`);
+      return false;
+    }
   }
 }
 

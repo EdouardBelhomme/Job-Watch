@@ -91,17 +91,27 @@ const MODE_LABELS: Record<AiAssessment['modeTravail'], [string, [string, string]
   non_precise: null,
 };
 
-/** Étiquettes tirées de la fiche de l'IA : elles remplacent celles des mots-clés pour ne pas se contredire. */
-function aiTags(ai: AiAssessment): string[] {
+/**
+ * Étiquettes de l'offre quand l'IA l'a notée : union des deux lectures. Les signaux d'alerte vus
+ * par les mots-clés (« senior », « suédois requis », « télétravail complet ») restent affichés même
+ * si l'IA répond « non précisé » ou autre chose ; ils ne sont simplement pas répétés.
+ */
+function aiTags(job: ScoredJob, ai: AiAssessment): string[] {
   const tags = ai.stack.map((name) => tagHtml(name, ...BLUE));
-  const labelled = [NIVEAU_LABELS[ai.niveau], LANGUE_LABELS[ai.langue], MODE_LABELS[ai.modeTravail], EMPLOYEUR_LABELS[ai.employeur]];
-  if (ai.anneesExperience !== null && ai.anneesExperience > 0) labelled.splice(1, 0, [`${plural(ai.anneesExperience, 'an exigé', 'ans exigés')}`, GREY]);
+  const labelled: Array<[string, [string, string]] | null> = [NIVEAU_LABELS[ai.niveau], LANGUE_LABELS[ai.langue], MODE_LABELS[ai.modeTravail], EMPLOYEUR_LABELS[ai.employeur]];
+  if (ai.anneesExperience !== null && ai.anneesExperience > 0) labelled.splice(1, 0, [plural(ai.anneesExperience, 'an exigé', 'ans exigés'), GREY]);
+
+  const shown = new Set(labelled.flatMap((entry) => (entry ? [entry[0]] : [])));
+  const keywordSignals = [job.seniorTitle ? 'senior' : null, ...job.flags.filter((flag) => WARNING_FLAGS.has(flag))];
+  for (const signal of keywordSignals) {
+    if (signal && !shown.has(signal)) labelled.push([signal, ORANGE]);
+  }
   for (const entry of labelled) if (entry) tags.push(tagHtml(entry[0], ...entry[1]));
   return tags;
 }
 
 function tagsOf(job: ScoredJob): string {
-  const tags = job.ai ? aiTags(job.ai) : job.tags.map((tag) => tagHtml(tag, ...BLUE));
+  const tags = job.ai ? aiTags(job, job.ai) : job.tags.map((tag) => tagHtml(tag, ...BLUE));
   for (const contract of contractTags(job.contractType)) tags.push(tagHtml(contract, ...GREY));
   if (job.salary) tags.push(tagHtml(truncateWords(job.salary, 60), ...GREEN));
   if (!job.ai) {

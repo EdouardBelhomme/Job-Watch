@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { aiConfig } from '../config/ai.js';
-import { buildBatchPrompt } from '../src/aiPrompt.js';
+import { buildBatchPrompt, truncateMiddle } from '../src/aiPrompt.js';
 import { parseAssessments } from '../src/aiSchema.js';
 import { applyAssessment, assessJobs } from '../src/assess.js';
-import type { LlmClient, LlmRequest, LlmResult } from '../src/gemini.js';
+import { geminiClient, type LlmClient, type LlmRequest, type LlmResult } from '../src/gemini.js';
 import { partitionForLlm } from '../src/llm.js';
 import { renderMail } from '../src/mail.js';
 import { scoreJob } from '../src/score.js';
@@ -59,7 +59,9 @@ function fakeClient(reply: (request: LlmRequest, call: number) => LlmResult) {
 }
 
 const noWait = { sleep: async () => {}, now: () => 0 };
-const [PRIMARY, GEMMA] = aiConfig.models.map((model) => model.id) as [string, string];
+const [PRIMARY, SECOND, GEMMA] = aiConfig.models.map((model) => model.id) as [string, string, string];
+const busy: LlmResult = { ok: false, kind: 'retry', reason: 'HTTP 503 service_unavailable', retryAfterMs: 30_000 };
+const tooMany: LlmResult = { ok: false, kind: 'retry', reason: 'HTTP 429 rate_limit_exceeded', retryAfterMs: 30_000 };
 
 test('IA, réponse valide : lots de 20 sur le modèle principal, la pertinence décide du bloc', async () => {
   const jobs = Array.from({ length: 23 }, (_, i) => job(i + 1));
@@ -124,57 +126,135 @@ test('IA, réponse hors schéma : seules les offres concernées retombent sur le
   }
 });
 
-test('IA, 429 : attente puis nouvel essai, puis repli sur Gemma par lots de 5 tronqués, puis mots-clés', async () => {
-  const jobs = Array.from({ length: 7 }, (_, i) => job(i + 1, { description: `TypeScript och React. ${'lång text '.repeat(400)}SLUT` }));
-  const tooMany: LlmResult = { ok: false, kind: 'retry', reason: 'HTTP 429 rate_limit_exceeded', retryAfterMs: 30_000 };
+test('IA, 429 ou 503 : le lot en cours descend la chaîne, le lot suivant retente le modèle principal', async () => {
+  const jobs = Array.from({ length: 45 }, (_, i) => job(i + 1));
   const waits: number[] = [];
-  const sleep = async (ms: number) => void waits.push(ms);
 
-  // 1) Un seul 429 : on attend la durée demandée, le second essai passe.
-  let run = fakeClient((request, call) => (call === 1 ? tooMany : answer(request)));
-  let result = await assessJobs(jobs, { client: run.client, sleep, now: () => 0 });
-  assert.deepEqual(run.requests.map((r) => r.model), [PRIMARY, PRIMARY]);
-  assert.deepEqual(waits, [30_000]);
-  assert.equal(result.assessments.size, 7);
-  assert.equal(result.report.requests, 2);
+  // Lot 1 : 503 sur le principal. Lot 2 : tout va bien. Lot 3 : 429 puis 503, Gemma termine.
+  let primaryCalls = 0;
+  let run = fakeClient((request) => {
+    if (request.model === PRIMARY) return ++primaryCalls === 2 ? answer(request) : primaryCalls === 1 ? busy : tooMany;
+    if (request.model === SECOND) return idsIn(request).length === 20 ? answer(request) : busy;
+    return answer(request);
+  });
+  let result = await assessJobs(jobs, { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
 
-  // 2) 429 persistant sur le modèle principal : Gemma prend le relais.
-  run = fakeClient((request) => (request.model === PRIMARY ? tooMany : answer(request)));
-  result = await assessJobs(jobs, { client: run.client, ...noWait });
-  assert.deepEqual(run.requests.map((r) => [r.model, idsIn(r).length]), [[PRIMARY, 7], [PRIMARY, 7], [GEMMA, 5], [GEMMA, 2]]);
-  assert.deepEqual(result.report.byModel, { [GEMMA]: 7 });
-  assert.match(result.report.notes.join('\n'), /modèle abandonné/);
-  const gemmaRequest = run.requests[2]!;
-  assert.ok(run.requests[0]!.input.includes('SLUT') && !gemmaRequest.input.includes('SLUT'), 'description tronquée pour Gemma');
-  assert.equal(gemmaRequest.thinkingLevel, null);
+  assert.deepEqual(run.requests.map((r) => [r.model, idsIn(r).length]), [
+    [PRIMARY, 20], [SECOND, 20], // lot 1
+    [PRIMARY, 20], // lot 2 : le principal est retenté
+    [PRIMARY, 5], [SECOND, 5], [GEMMA, 3], [GEMMA, 2], // lot 3
+  ]);
+  assert.deepEqual(result.report.byModel, { [SECOND]: 20, [PRIMARY]: 20, [GEMMA]: 5 });
+  assert.equal(result.assessments.size, 45);
+  assert.equal(result.assessments.get('jobtech:1')?.model, SECOND);
+  assert.equal(result.assessments.get('jobtech:21')?.model, PRIMARY);
+  assert.equal(result.assessments.get('jobtech:45')?.model, GEMMA);
+  assert.ok(!waits.includes(30_000), 'pas d’attente avant de passer au modèle suivant');
+  assert.match(result.report.notes.join('\n'), /confié au modèle suivant/);
 
-  // 3) Tout est en 429 : aucun plantage, tout le monde sur les mots-clés.
+  // Toute la chaîne en 429 : le dernier modèle attend, retente une fois, puis mots-clés. Aucun plantage.
+  waits.length = 0;
   run = fakeClient(() => tooMany);
-  result = await assessJobs(jobs, { client: run.client, ...noWait });
+  result = await assessJobs(jobs.slice(0, 3), { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
+  assert.deepEqual(run.requests.map((r) => r.model), [PRIMARY, SECOND, GEMMA, GEMMA]);
+  assert.ok(waits.includes(30_000));
   assert.equal(result.assessments.size, 0);
-  assert.equal(result.report.keywordOnly, 7);
-  assert.equal(run.requests.length, 4, 'deux essais par modèle');
+  assert.equal(result.report.keywordOnly, 3);
 
-  // 4) Quota journalier épuisé : pas d'attente, on change de modèle tout de suite.
+  // Quota du jour épuisé : ce n'est pas passager, le modèle n'est pas retenté aux lots suivants.
   run = fakeClient((request) => (request.model === PRIMARY ? { ok: false, kind: 'model', reason: 'HTTP 429 quota_exceeded', retryAfterMs: null } : answer(request)));
   result = await assessJobs(jobs, { client: run.client, ...noWait });
-  assert.deepEqual(run.requests.map((r) => r.model), [PRIMARY, GEMMA, GEMMA]);
+  assert.deepEqual(run.requests.map((r) => r.model), [PRIMARY, SECOND, SECOND, SECOND]);
+});
+
+test('IA, Gemma : lots de 3, début et fin des longues annonces, rythme sous 16 000 jetons par minute', async () => {
+  const long = `DEBUT-ANNONCE ${'mellantext '.repeat(1500)}Krav: flytande svenska och 5 års erfarenhet. FIN-ANNONCE`;
+  const jobs = Array.from({ length: 7 }, (_, i) => job(i + 1, { description: `TypeScript. ${long}` }));
+  const gemma = aiConfig.models[2]!;
+  let clock = 0;
+  const starts: number[] = [];
+  const { client, requests } = fakeClient((request) => (starts.push(clock), (clock += 20_000), { ...answer(request), totalTokens: 8000 }));
+
+  const { assessments } = await assessJobs(jobs, { client, config: { ...aiConfig, models: [gemma] }, sleep: async (ms) => void (clock += ms), now: () => clock });
+
+  assert.deepEqual(requests.map((r) => idsIn(r).length), [3, 3, 1]);
+  assert.equal(assessments.size, 7);
+  const first = requests[0]!.input;
+  assert.ok(first.includes('DEBUT-ANNONCE') && first.includes('FIN-ANNONCE') && first.includes('flytande svenska'), 'début et fin gardés');
+  assert.match(first, /\[… passage coupé …\]/);
+  assert.ok(first.length < 3 * 6000 + 1500, `requête de ${first.length} caractères`);
+  // 8 000 jetons par requête : au plus 16 000 jetons sur toute minute glissante.
+  for (let i = 1; i < starts.length; i++) assert.ok(starts[i]! - starts[i - 1]! >= 30_000, `écart de ${starts[i]! - starts[i - 1]!} ms`);
+
+  const cut = truncateMiddle(`${'a '.repeat(5000)}fin`, 1000);
+  assert.ok(cut.length <= 1000 && cut.startsWith('a a') && cut.endsWith('fin'));
+  assert.equal(truncateMiddle('court', 1000), 'court');
+});
+
+test('IA, température et grille : température 0 envoyée, grille de notation dans le prompt', async () => {
+  assert.deepEqual(aiConfig.models.map((m) => [m.id, m.temperature]), [[PRIMARY, 0], [SECOND, 0], [GEMMA, 0]]);
+  assert.equal(SECOND, 'gemini-3.1-flash-lite');
+
+  const sent: Array<Record<string, any>> = [];
+  mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)));
+    return new Response(JSON.stringify({ status: 'completed', usage: { total_tokens: 12 }, steps: [{ type: 'thought' }, { type: 'model_output', content: [{ type: 'text', text: '{"offres":[]}' }] }] }));
+  });
+  const client = geminiClient('clé-de-test');
+  const request = { system: 's', input: 'i', timeoutMs: 1000 };
+  assert.deepEqual(await client.generate({ ...request, model: PRIMARY, thinkingLevel: 'low', temperature: 0 }), { ok: true, text: '{"offres":[]}', totalTokens: 12 });
+  await client.generate({ ...request, model: GEMMA, thinkingLevel: null, temperature: 0 });
+  await client.generate({ ...request, model: 'autre', thinkingLevel: null, temperature: null });
+  mock.restoreAll();
+
+  assert.deepEqual(sent[0]!.generation_config, { max_output_tokens: 8192, thinking_level: 'low', temperature: 0 });
+  assert.deepEqual(sent[1]!.generation_config, { max_output_tokens: 8192, temperature: 0 });
+  assert.deepEqual(sent[2]!.generation_config, { max_output_tokens: 8192 });
+  assert.equal(sent[0]!.store, false);
+  assert.ok(!JSON.stringify(sent).includes('clé-de-test'), 'la clé reste dans l’en-tête');
+
+  const { system } = buildBatchPrompt(partitionForLlm([job(1)]).eligible, null);
+  for (const line of ['8 à 10 : poste de développeur junior', '5 à 7 : poste de développeur sur une stack proche', '2 à 4 : poste de développeur senior', '0 à 1 : pas un poste de développeur']) assert.ok(system.includes(line), line);
+});
+
+test('IA, étiquettes : les alertes des mots-clés restent affichées quand l’IA ne les voit pas', () => {
+  const vague: AiAssessment = { model: GEMMA, pertinence: 6, niveau: 'non_precise', anneesExperience: null, langue: 'non_precise', employeur: 'non_precise', stack: ['React'], modeTravail: 'non_precise', resume: 'Résumé de deux phrases. Suffisamment long.' };
+  const render = (j: ScoredJob, ai: AiAssessment) => renderMail({ date: new Date(), jobs: [applyAssessment(j, ai)], sources: [], stats: { collected: 1, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0 }, ai: null }).html;
+  const count = (html: string, tag: string) => html.split(`>${tag}</span>`).length - 1;
+
+  // Cas réel Academic Work : mots-clés « suédois courant demandé », IA « langue non précisée ».
+  const swedish = job(1, { title: 'Senior Frontendutvecklare', description: 'React. Flytande svenska krävs. 100 % remote.' });
+  let html = render(swedish, vague);
+  for (const tag of ['suédois requis', 'senior', 'télétravail complet', 'React']) assert.equal(count(html, tag), 1, tag);
+
+  // L'IA contredit les mots-clés : les deux lectures sont visibles.
+  html = render(swedish, { ...vague, langue: 'anglais_suffisant', modeTravail: 'hybride' });
+  for (const tag of ['anglais suffisant', 'suédois requis', 'hybride', 'télétravail complet']) assert.equal(count(html, tag), 1, tag);
+
+  // L'IA voit la même chose : pas de doublon.
+  html = render(swedish, { ...vague, niveau: 'senior', langue: 'suedois_requis', modeTravail: 'teletravail_complet' });
+  for (const tag of ['suédois requis', 'senior', 'télétravail complet']) assert.equal(count(html, tag), 1, tag);
+
+  // Rien de signalé par les mots-clés : rien d'ajouté.
+  html = render(job(2), vague);
+  for (const tag of ['suédois requis', 'senior', 'télétravail complet']) assert.equal(count(html, tag), 0, tag);
 });
 
 test('IA : jamais plus de 30 requêtes par exécution, ni au-delà de la durée maximale', async () => {
   const jobs = Array.from({ length: 200 }, (_, i) => job(i + 1));
-  const gemmaOnly = { ...aiConfig, models: [aiConfig.models[1]!] };
+  const gemmaOnly = { ...aiConfig, models: [aiConfig.models[2]!] };
   let run = fakeClient((request) => answer(request));
   let result = await assessJobs(jobs, { client: run.client, config: gemmaOnly, ...noWait });
   assert.equal(run.requests.length, 30);
-  assert.equal(result.assessments.size, 150);
-  assert.match(result.report.notes.join('\n'), /budget de 30 requêtes atteint, 50 offres sur les mots-clés/);
+  assert.equal(result.assessments.size, 90);
+  assert.equal(result.report.keywordOnly, 110);
+  assert.match(result.report.notes.join('\n'), /budget de 30 requêtes atteint/);
 
   let clock = 0;
-  run = fakeClient((request) => ((clock += 4 * 60_000), answer(request)));
+  run = fakeClient((request) => ((clock += 5 * 60_000), answer(request)));
   result = await assessJobs(jobs, { client: run.client, config: gemmaOnly, sleep: async () => {}, now: () => clock });
   assert.equal(run.requests.length, 2);
-  assert.match(result.report.notes.join('\n'), /durée maximale de 6 min atteinte/);
+  assert.match(result.report.notes.join('\n'), /durée maximale de 8 min atteinte/);
 });
 
 test('IA, clé absente : aucun appel, le mail part avec les mots-clés', async () => {

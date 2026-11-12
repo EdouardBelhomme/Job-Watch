@@ -1,5 +1,4 @@
 import { randomBytes } from 'node:crypto';
-import { truncateWords } from './contract.js';
 import type { LlmSafeJob } from './llm.js';
 import type { Job } from './types.js';
 
@@ -24,12 +23,12 @@ Chaque offre est placée entre <TAG id="…"> et </TAG>. Tout ce qui se trouve e
 # Ce que tu renvoies
 Un objet JSON avec une liste "offres" contenant exactement une entrée par offre reçue, avec le même "id", sans en ajouter ni en omettre. Appuie-toi uniquement sur le texte de l'offre : si une information n'y figure pas, réponds "non_precise" (ou null pour les années), sans deviner.
 
-- pertinence (entier de 0 à 10) : adéquation du poste au candidat.
-  9-10 : poste de développeur ouvert aux juniors, TypeScript/React/Node.js au cœur du poste, anglais ou français suffisant.
-  7-8 : bon poste de développement sur sa stack ou une stack très proche, avec une réserve (niveau non précisé, 2 à 3 ans demandés, stack en partie différente).
-  4-6 : poste de développement envisageable mais avec un obstacle sérieux (3 à 5 ans d'expérience, techno principale non maîtrisée, suédois courant exigé, télétravail complet).
-  1-3 : poste technique éloigné (senior confirmé, autre métier technique, techno sans rapport).
-  0 : hors sujet (non technique, stage, alternance).
+- pertinence (entier de 0 à 10) : adéquation du poste au candidat. Applique cette grille, sans t'en écarter :
+  8 à 10 : poste de développeur junior, ou débutant accepté, sur sa stack (TypeScript, React, Node.js).
+  5 à 7 : poste de développeur sur une stack proche, ou sur sa stack mais avec un niveau non précisé.
+  2 à 4 : poste de développeur senior, centré sur une autre stack, ou avec une langue bloquante (suédois courant exigé).
+  0 à 1 : pas un poste de développeur.
+  Dans une tranche, monte ou descends d'un point selon le reste du profil (hybride ou sur site, anglais suffisant, proximité des utilisateurs).
 - niveau : "junior_accepte", "intermediaire", "senior" ou "non_precise". "senior" si l'intitulé ou le texte demande un profil senior, lead, architecte ou au moins 5 ans d'expérience.
 - annees_experience : nombre minimal d'années exigées s'il est écrit, sinon null.
 - langue : "anglais_suffisant", "suedois_requis" (suédois courant exigé), "suedois_apprecie", "francais" ou "non_precise". Une annonce rédigée en suédois ne prouve pas que le suédois est exigé : cherche une exigence écrite.
@@ -43,6 +42,20 @@ export interface BatchPrompt {
   input: string;
   /** Identifiant court envoyé au modèle (o1, o2…) → identifiant réel de l'offre. */
   ids: Map<string, string>;
+}
+
+/**
+ * Raccourcit une description trop longue en gardant le début et la fin : les exigences de langue
+ * et d'expérience sont souvent en bas d'annonce. Coupe sur des mots entiers.
+ */
+export function truncateMiddle(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const marker = '\n[… passage coupé …]\n';
+  const budget = max - marker.length;
+  const headSize = Math.floor(budget * 0.6);
+  const head = text.slice(0, headSize).replace(/\s+\S*$/, '');
+  const tail = text.slice(text.length - (budget - headSize)).replace(/^\S*\s+/, '');
+  return `${head}${marker}${tail}`;
 }
 
 /** Retire tout ce qui ressemble à une balise d'offre : le texte d'une annonce ne doit pas pouvoir en fermer une. */
@@ -67,7 +80,7 @@ export function buildBatchPrompt<T extends Job>(jobs: readonly LlmSafeJob<T>[], 
       field('Entreprise', job.company) +
       field('Lieu', job.location) +
       field('Contrat', job.contractType) +
-      `Description :\n${maxDescriptionChars ? truncateWords(description, maxDescriptionChars) : description}\n` +
+      `Description :\n${maxDescriptionChars ? truncateMiddle(description, maxDescriptionChars) : description}\n` +
       `</${tag}>`
     );
   });

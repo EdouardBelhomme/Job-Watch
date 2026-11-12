@@ -12,6 +12,7 @@ export interface LlmRequest {
   system: string;
   input: string;
   thinkingLevel: string | null;
+  temperature: number | null;
   timeoutMs: number;
 }
 
@@ -19,7 +20,7 @@ export type LlmResult =
   | { ok: true; text: string; totalTokens: number | null }
   | {
       ok: false;
-      /** 'retry' : surcharge ou limite par minute, on peut attendre. 'model' : ce modèle est inutilisable pour cette exécution. 'batch' : seule cette réponse est inutilisable. */
+      /** 'retry' : surcharge ou limite par minute, passagère. 'model' : ce modèle est inutilisable pour toute l'exécution. 'batch' : seule cette réponse est inutilisable. */
       kind: 'retry' | 'model' | 'batch';
       reason: string;
       retryAfterMs: number | null;
@@ -39,7 +40,7 @@ interface InteractionResponse {
 
 export function geminiClient(apiKey: string): LlmClient {
   return {
-    async generate({ model, system, input, thinkingLevel, timeoutMs }) {
+    async generate({ model, system, input, thinkingLevel, temperature, timeoutMs }) {
       let res: Response;
       try {
         res = await fetch(ENDPOINT, {
@@ -51,7 +52,11 @@ export function geminiClient(apiKey: string): LlmClient {
             system_instruction: system,
             input,
             response_format: { type: 'text', mime_type: 'application/json', schema: responseSchema },
-            generation_config: { max_output_tokens: 8192, ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}) },
+            generation_config: {
+              max_output_tokens: 8192,
+              ...(thinkingLevel ? { thinking_level: thinkingLevel } : {}),
+              ...(temperature !== null ? { temperature } : {}),
+            },
             // Pas de conservation côté Google pour une relecture ultérieure.
             store: false,
           }),

@@ -22,6 +22,8 @@ const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
 const DRY_RUN = process.argv.includes('--dry-run');
 const DRY_RUN_FILE = 'out/mail.html';
 const DRY_RUN_DATA_FILE = 'out/offres.json';
+/** `--ignore-seen` (avec `--dry-run` seulement) : traite toutes les offres comme nouvelles, pour calibrer le score et l'IA. */
+const IGNORE_SEEN = process.argv.includes('--ignore-seen');
 /** `--send-test` : le mail du jour est envoyé pour contrôler son rendu, seen.json n'est pas modifié. */
 const SEND_TEST = process.argv.includes('--send-test');
 
@@ -71,12 +73,14 @@ function printJobs(kept: ScoredJob[]) {
 
 async function main() {
   if (DRY_RUN && SEND_TEST) throw new Error('--dry-run et --send-test ne se combinent pas');
+  // Hors mode d'essai, ignorer seen.json renverrait toutes les offres déjà envoyées.
+  if (IGNORE_SEEN && !DRY_RUN) throw new Error('--ignore-seen ne fonctionne qu’avec --dry-run');
 
   const { jobs: collected, reports } = await collect();
 
   // Le score vient avant le dédoublonnage : à lien identique, on garde l'offre la mieux notée.
   const { jobs: unique, duplicates } = dedupe(collected.map(scoreJob), (job) => job.score);
-  const seen = await loadSeen();
+  const seen = IGNORE_SEEN ? {} : await loadSeen();
   const scored = unique.filter((job) => !isSeen(seen, job));
   // Retenues par les mots-clés : ce sont elles, et elles seules, qui sont soumises à l'IA.
   const eligible = scored.filter((job) => job.block !== null);
