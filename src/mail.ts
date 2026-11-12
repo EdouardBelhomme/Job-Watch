@@ -1,7 +1,8 @@
+import { aiConfig } from '../config/ai.js';
 import { thresholds } from '../config/scoring.js';
 import { contractTags, truncateWords } from './contract.js';
-import { describeSource, type RunStats } from './report.js';
-import type { Area, Block, ScoredJob, SourceReport } from './types.js';
+import { describeAi, describeSource, type RunStats } from './report.js';
+import type { AiAssessment, AiReport, Area, Block, ScoredJob, SourceReport } from './types.js';
 
 export interface MailInput {
   date: Date;
@@ -9,8 +10,8 @@ export interface MailInput {
   jobs: ScoredJob[];
   sources: SourceReport[];
   stats: RunStats;
-  /** Modèle d'IA utilisé, ou null quand le mail repose sur le score par mots-clés. */
-  ai: string | null;
+  /** Bilan de l'étage IA, ou null quand il n'a pas tourné. */
+  ai: AiReport | null;
 }
 
 export interface OutgoingMail {
@@ -59,15 +60,65 @@ function tagHtml(label: string, background: string, color: string): string {
   return `<span style="display:inline-block;margin:0 4px 4px 0;padding:1px 7px;border-radius:9px;background:${background};color:${color};font-size:12px;white-space:nowrap">${escapeHtml(label)}</span>`;
 }
 
+const GREY: [string, string] = ['#f3f4f6', '#374151'];
+const ORANGE: [string, string] = ['#ffedd5', '#9a3412'];
+const GREEN: [string, string] = ['#dcfce7', '#14532d'];
+const BLUE: [string, string] = ['#dbeafe', '#1e3a8a'];
+
+const NIVEAU_LABELS: Record<AiAssessment['niveau'], [string, [string, string]] | null> = {
+  junior_accepte: ['junior accepté', GREEN],
+  intermediaire: ['intermédiaire', GREY],
+  senior: ['senior', ORANGE],
+  non_precise: null,
+};
+const LANGUE_LABELS: Record<AiAssessment['langue'], [string, [string, string]] | null> = {
+  anglais_suffisant: ['anglais suffisant', GREEN],
+  suedois_requis: ['suédois requis', ORANGE],
+  suedois_apprecie: ['suédois apprécié', GREY],
+  francais: ['français', GREY],
+  non_precise: null,
+};
+const EMPLOYEUR_LABELS: Record<AiAssessment['employeur'], [string, [string, string]] | null> = {
+  entreprise_finale: ['entreprise finale', GREY],
+  esn: ['ESN', GREY],
+  cabinet_placement: ['cabinet de placement', GREY],
+  non_precise: null,
+};
+const MODE_LABELS: Record<AiAssessment['modeTravail'], [string, [string, string]] | null> = {
+  sur_site: ['sur site', GREY],
+  hybride: ['hybride', GREY],
+  teletravail_complet: ['télétravail complet', ORANGE],
+  non_precise: null,
+};
+
+/** Étiquettes tirées de la fiche de l'IA : elles remplacent celles des mots-clés pour ne pas se contredire. */
+function aiTags(ai: AiAssessment): string[] {
+  const tags = ai.stack.map((name) => tagHtml(name, ...BLUE));
+  const labelled = [NIVEAU_LABELS[ai.niveau], LANGUE_LABELS[ai.langue], MODE_LABELS[ai.modeTravail], EMPLOYEUR_LABELS[ai.employeur]];
+  if (ai.anneesExperience !== null && ai.anneesExperience > 0) labelled.splice(1, 0, [`${plural(ai.anneesExperience, 'an exigé', 'ans exigés')}`, GREY]);
+  for (const entry of labelled) if (entry) tags.push(tagHtml(entry[0], ...entry[1]));
+  return tags;
+}
+
 function tagsOf(job: ScoredJob): string {
-  const tags = job.tags.map((tag) => tagHtml(tag, '#dbeafe', '#1e3a8a'));
-  for (const contract of contractTags(job.contractType)) tags.push(tagHtml(contract, '#f3f4f6', '#374151'));
-  if (job.salary) tags.push(tagHtml(truncateWords(job.salary, 60), '#dcfce7', '#14532d'));
-  for (const flag of job.flags) {
-    tags.push(WARNING_FLAGS.has(flag) ? tagHtml(flag, '#ffedd5', '#9a3412') : tagHtml(flag, '#f3f4f6', '#374151'));
+  const tags = job.ai ? aiTags(job.ai) : job.tags.map((tag) => tagHtml(tag, ...BLUE));
+  for (const contract of contractTags(job.contractType)) tags.push(tagHtml(contract, ...GREY));
+  if (job.salary) tags.push(tagHtml(truncateWords(job.salary, 60), ...GREEN));
+  if (!job.ai) {
+    for (const flag of job.flags) tags.push(tagHtml(flag, ...(WARNING_FLAGS.has(flag) ? ORANGE : GREY)));
   }
   return tags.join('');
 }
+
+/** Note de l'IA et score par mots-clés côte à côte, pour comparer les deux. */
+function scoresOf(job: ScoredJob): string {
+  if (!job.ai) return `mots-clés ${job.score}`;
+  const cap = job.aiCapReason ? `, hors premier bloc : ${job.aiCapReason}` : '';
+  return `IA ${job.ai.pertinence}/10${cap} · mots-clés ${job.score}`;
+}
+
+/** Ordre dans un bloc : les offres notées par l'IA d'abord, par pertinence, puis par score de mots-clés. */
+const byRelevance = (a: ScoredJob, b: ScoredJob) => (b.ai?.pertinence ?? -1) - (a.ai?.pertinence ?? -1) || b.score - a.score;
 
 /** Intitulé cliquable. Seuls les liens http(s) deviennent des liens. */
 function titleHtml(job: ScoredJob, size: number): string {
@@ -86,14 +137,14 @@ const placeOf = (job: ScoredJob) => `${escapeHtml(job.company ?? 'Entreprise non
 function compactJobHtml(job: ScoredJob): string {
   const others = otherTitlesOf(job);
   return `<tr><td style="padding:6px 0;border-bottom:1px solid #f3f4f6;font-size:14px;line-height:1.4">
-${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· score ${job.score}</span>${others ? ` <span style="color:#9ca3af;font-size:12px">· ${others}</span>` : ''}
+${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· ${escapeHtml(scoresOf(job))}</span>${others ? ` <span style="color:#9ca3af;font-size:12px">· ${others}</span>` : ''}
 </td></tr>`;
 }
 
 function jobHtml(job: ScoredJob): string {
   const title = titleHtml(job, 16);
-  const summary = job.summary
-    ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.summary)}</div>`
+  const summary = job.ai
+    ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.ai.resume)}</div>`
     : job.description.trim()
       ? `<div style="margin-top:4px;color:#4b5563;font-size:14px;line-height:1.4;font-style:italic">${escapeHtml(excerpt(job.description))}</div>`
       : '';
@@ -105,14 +156,14 @@ ${others ? `<div style="margin-top:1px;color:#9ca3af;font-size:12px">${others}</
 <div style="margin-top:2px;color:#374151;font-size:14px">${placeOf(job)}</div>
 ${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}
 ${summary}
-<div style="margin-top:6px;color:#6b7280;font-size:12px">Score ${job.score} · ${escapeHtml(job.reasons.join(', '))} · via ${escapeHtml(job.source)}</div>
+<div style="margin-top:6px;color:#6b7280;font-size:12px">${escapeHtml(scoresOf(job))} : ${escapeHtml(job.reasons.join(', '))} · via ${escapeHtml(job.source)}${job.ai ? ` · ${escapeHtml(job.ai.model)}` : ''}</div>
 </td></tr>`;
 }
 
 function blocksHtml(jobs: ScoredJob[]): string {
   const sections: string[] = [];
   for (const { block, title, color } of BLOCKS) {
-    const inBlock = jobs.filter((job) => job.block === block).sort((a, b) => b.score - a.score);
+    const inBlock = jobs.filter((job) => job.block === block).sort(byRelevance);
     if (inBlock.length === 0) continue;
     sections.push(
       `<tr><td style="padding:24px 0 4px"><div style="font-size:19px;font-weight:700;color:${color};border-bottom:2px solid ${color};padding-bottom:4px">${title} (${inBlock.length})</div></td></tr>`,
@@ -143,20 +194,24 @@ function footerLines(input: MailInput): string[] {
       `${stats.excluded} exclues sur l'intitulé, ${stats.ineligible} sans stack ni intitulé de développeur, ${stats.belowThreshold} sous le seuil.`,
   );
   lines.push(`Offres déjà connues écartées : ${stats.alreadySent}.`);
-  lines.push(`Seuils : à voir en premier ≥ ${thresholds.top}, à regarder ≥ ${thresholds.aRegarder}, limite ≥ ${thresholds.limite}.`);
-  lines.push(input.ai ? `IA : ${input.ai}.` : 'IA : non utilisée, score par mots-clés et extrait de la description.');
+  lines.push(`Seuils par mots-clés : à voir en premier ≥ ${thresholds.top}, à regarder ≥ ${thresholds.aRegarder}, limite ≥ ${thresholds.limite}.`);
+  if (input.jobs.some((job) => job.ai)) {
+    const t = aiConfig.thresholds;
+    lines.push(`Seuils de l'IA (pertinence sur 10) : à voir en premier ≥ ${t.top}, à regarder ≥ ${t.aRegarder}, limite ≥ ${t.limite}.`);
+  }
+  lines.push(...describeAi(input.ai));
   return lines;
 }
 
 function textOf(input: MailInput, subject: string): string {
   const lines = [subject, ''];
   for (const { block, title } of BLOCKS) {
-    const inBlock = input.jobs.filter((job) => job.block === block).sort((a, b) => b.score - a.score);
+    const inBlock = input.jobs.filter((job) => job.block === block).sort(byRelevance);
     if (inBlock.length === 0) continue;
     lines.push(`== ${title} (${inBlock.length}) ==`);
     for (const { area, title: areaTitle } of AREAS) {
       for (const job of inBlock.filter((j) => j.area === area)) {
-        lines.push(`[${areaTitle}] ${job.title} — ${job.company ?? '?'} (${job.location}) · score ${job.score}`, `  ${job.url}`);
+        lines.push(`[${areaTitle}] ${job.title} — ${job.company ?? '?'} (${job.location}) · ${scoresOf(job)}`, `  ${job.url}`);
       }
     }
     lines.push('');

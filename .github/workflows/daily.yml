@@ -42,8 +42,8 @@ jobs:
           # Inutilisés tant que franceTravail.enabled vaut false dans config/search.ts.
           FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
           FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
-          # Étape Gemini, à venir :
-          # GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Sans cette clé, le mail part quand même, avec le score par mots-clés.
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
       # Seulement si le mail est parti : src/index.ts n'écrit `mail_sent=true` qu'après un envoi
       # réussi et la mise à jour de seen.json. Un envoi en échec fait aussi échouer l'étape précédente.

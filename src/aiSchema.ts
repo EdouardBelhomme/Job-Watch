@@ -1,0 +1,129 @@
+import type { AiAssessment } from './types.js';
+
+export const NIVEAUX = ['junior_accepte', 'intermediaire', 'senior', 'non_precise'] as const;
+export const LANGUES = ['anglais_suffisant', 'suedois_requis', 'suedois_apprecie', 'francais', 'non_precise'] as const;
+export const EMPLOYEURS = ['entreprise_finale', 'esn', 'cabinet_placement', 'non_precise'] as const;
+export const MODES_TRAVAIL = ['sur_site', 'hybride', 'teletravail_complet', 'non_precise'] as const;
+
+/** Schéma JSON transmis à l'API (`response_format.schema`). Les bornes sont revérifiées ici : l'API ne les garantit pas toutes. */
+export const responseSchema = {
+  type: 'object',
+  properties: {
+    offres: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          id: { type: 'string', description: "Identifiant de l'offre, recopié tel quel." },
+          pertinence: { type: 'integer', minimum: 0, maximum: 10 },
+          niveau: { type: 'string', enum: NIVEAUX },
+          annees_experience: { type: ['integer', 'null'], description: "Années d'expérience exigées, null si non indiqué." },
+          langue: { type: 'string', enum: LANGUES },
+          employeur: { type: 'string', enum: EMPLOYEURS },
+          stack: { type: 'array', items: { type: 'string' }, description: 'Technologies centrales du poste, 6 au plus.' },
+          mode_travail: { type: 'string', enum: MODES_TRAVAIL },
+          resume: { type: 'string', description: 'Deux phrases en français.' },
+        },
+        required: ['id', 'pertinence', 'niveau', 'annees_experience', 'langue', 'employeur', 'stack', 'mode_travail', 'resume'],
+      },
+    },
+  },
+  required: ['offres'],
+} as const;
+
+const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T => typeof value === 'string' && (values as readonly string[]).includes(value);
+
+/** Une adresse web ou mail, ou du balisage, n'a rien à faire dans un résumé ou un nom de techno. */
+const SUSPICIOUS = /https?:|www\.|[\w.-]+@[\w-]+\.\w|<[a-z/!]/i;
+
+/** Contrôle d'une entrée. Renvoie la raison du rejet, ou l'évaluation validée. */
+function validateEntry(entry: unknown, model: string): AiAssessment | string {
+  if (typeof entry !== 'object' || entry === null) return "entrée qui n'est pas un objet";
+  const e = entry as Record<string, unknown>;
+
+  if (!Number.isInteger(e.pertinence) || (e.pertinence as number) < 0 || (e.pertinence as number) > 10) return 'pertinence hors de 0 à 10';
+  if (!isOneOf(NIVEAUX, e.niveau)) return 'niveau inconnu';
+  if (!isOneOf(LANGUES, e.langue)) return 'langue inconnue';
+  if (!isOneOf(EMPLOYEURS, e.employeur)) return "type d'employeur inconnu";
+  if (!isOneOf(MODES_TRAVAIL, e.mode_travail)) return 'mode de travail inconnu';
+
+  const annees = e.annees_experience ?? null;
+  if (annees !== null && (!Number.isInteger(annees) || (annees as number) < 0 || (annees as number) > 40)) return "années d'expérience invalides";
+
+  if (!Array.isArray(e.stack) || e.stack.length > 12) return 'stack invalide';
+  const stack: string[] = [];
+  for (const item of e.stack) {
+    if (typeof item !== 'string' || item.length > 40 || SUSPICIOUS.test(item)) return 'stack invalide';
+    const name = item.replace(/\s+/g, ' ').trim();
+    if (name && !stack.some((s) => s.toLowerCase() === name.toLowerCase())) stack.push(name);
+  }
+
+  if (typeof e.resume !== 'string') return 'résumé absent';
+  const resume = e.resume.replace(/\s+/g, ' ').trim();
+  if (resume.length < 20 || resume.length > 700) return 'résumé de longueur anormale';
+  if (SUSPICIOUS.test(resume)) return 'résumé contenant un lien, une adresse ou du balisage';
+
+  return {
+    model,
+    pertinence: e.pertinence as number,
+    niveau: e.niveau,
+    anneesExperience: annees as number | null,
+    langue: e.langue,
+    employeur: e.employeur,
+    stack: stack.slice(0, 6),
+    modeTravail: e.mode_travail,
+    resume,
+  };
+}
+
+export interface ParsedAssessments {
+  /** Évaluations valides, par identifiant d'offre du lot. */
+  valid: Map<string, AiAssessment>;
+  /** Ce qui a été écarté et pourquoi : affiché dans le résumé d'exécution. */
+  rejected: string[];
+}
+
+/**
+ * Lit la réponse du modèle. Rien n'est supposé fiable : JSON illisible, identifiant inconnu ou en
+ * double, valeur hors bornes ou hors liste. Une offre sans évaluation valide reste sur les mots-clés.
+ */
+export function parseAssessments(text: string, expectedIds: readonly string[], model: string): ParsedAssessments {
+  const valid = new Map<string, AiAssessment>();
+  const rejected: string[] = [];
+
+  // Certains modèles entourent le JSON de texte ou de ``` : on prend de la première accolade à la dernière.
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  let data: unknown;
+  try {
+    data = JSON.parse(start >= 0 && end > start ? text.slice(start, end + 1) : text);
+  } catch {
+    return { valid, rejected: ['réponse qui n’est pas du JSON'] };
+  }
+  const entries = (data as { offres?: unknown } | null)?.offres;
+  if (!Array.isArray(entries)) return { valid, rejected: ['réponse sans liste « offres »'] };
+
+  const expected = new Set(expectedIds);
+  const duplicated = new Set<string>();
+  for (const entry of entries) {
+    const id = (entry as { id?: unknown } | null)?.id;
+    if (typeof id !== 'string' || !expected.has(id)) {
+      rejected.push('identifiant inconnu');
+      continue;
+    }
+    if (valid.has(id) || duplicated.has(id)) {
+      // Deux fiches pour la même offre : on ne sait pas laquelle croire.
+      valid.delete(id);
+      duplicated.add(id);
+      rejected.push(`${id} : identifiant en double`);
+      continue;
+    }
+    const result = validateEntry(entry, model);
+    if (typeof result === 'string') rejected.push(`${id} : ${result}`);
+    else valid.set(id, result);
+  }
+  for (const id of expectedIds) {
+    if (!valid.has(id) && !rejected.some((reason) => reason.startsWith(`${id} :`))) rejected.push(`${id} : absente de la réponse`);
+  }
+  return { valid, rejected };
+}

@@ -1,10 +1,11 @@
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
-import { thresholds } from '../config/scoring.js';
 import { searchConfig } from '../config/search.js';
+import { applyAssessment, assessJobs } from './assess.js';
 import { dedupe } from './dedupe.js';
+import { geminiClient } from './gemini.js';
 import { renderMail } from './mail.js';
 import { sourcePolicies } from './policy.js';
-import { describeSource, type RunStats } from './report.js';
+import { describeAi, describeSource, type RunStats } from './report.js';
 import { scoreJob } from './score.js';
 import { isSeen, loadSeen, saveSeen, updateSeen } from './seen.js';
 import { sendMail } from './send.js';
@@ -20,6 +21,7 @@ const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
 /** `--dry-run` : le mail est écrit dans ce fichier, rien n'est envoyé et seen.json n'est pas modifié. */
 const DRY_RUN = process.argv.includes('--dry-run');
 const DRY_RUN_FILE = 'out/mail.html';
+const DRY_RUN_DATA_FILE = 'out/offres.json';
 /** `--send-test` : le mail du jour est envoyé pour contrôler son rendu, seen.json n'est pas modifié. */
 const SEND_TEST = process.argv.includes('--send-test');
 
@@ -61,7 +63,7 @@ function printJobs(kept: ScoredJob[]) {
       console.log(`${String(job.score).padStart(3)}  [${job.area}] (offre ${job.source} : détail non journalisé)`);
       continue;
     }
-    console.log(`${String(job.score).padStart(3)}  [${job.area}] ${job.title} — ${job.company ?? '?'} (${job.location})`);
+    console.log(`${job.ai ? `IA ${String(job.ai.pertinence).padStart(2)}/10 ` : ''}${String(job.score).padStart(3)}  [${job.area}] ${job.title} — ${job.company ?? '?'} (${job.location})`);
     console.log(`     ${job.reasons.join(', ')}${job.flags.length ? `  | ${job.flags.join(', ')}` : ''}`);
     console.log(`     ${job.url}`);
   }
@@ -76,7 +78,8 @@ async function main() {
   const { jobs: unique, duplicates } = dedupe(collected.map(scoreJob), (job) => job.score);
   const seen = await loadSeen();
   const scored = unique.filter((job) => !isSeen(seen, job));
-  const kept = scored.filter((job) => job.block !== null).sort((a, b) => b.score - a.score);
+  // Retenues par les mots-clés : ce sont elles, et elles seules, qui sont soumises à l'IA.
+  const eligible = scored.filter((job) => job.block !== null);
   const excluded = scored.filter((job) => job.excluded).length;
   const ineligible = scored.filter((job) => !job.excluded && !job.eligible).length;
   const stats: RunStats = {
@@ -85,8 +88,16 @@ async function main() {
     alreadySent: unique.length - scored.length,
     excluded,
     ineligible,
-    belowThreshold: scored.length - kept.length - excluded - ineligible,
+    belowThreshold: scored.length - eligible.length - excluded - ineligible,
   };
+
+  // L'IA n'est jamais bloquante : sans clé, sur quota ou sur réponse invalide, l'offre garde son bloc par mots-clés.
+  const apiKey = process.env.GEMINI_API_KEY;
+  const { assessments, report: aiReport } = await assessJobs(eligible, { client: apiKey ? geminiClient(apiKey) : null });
+  const kept = eligible
+    .map((job) => applyAssessment(job, assessments.get(job.id)))
+    .filter((job) => job.block !== null)
+    .sort((a, b) => (b.ai?.pertinence ?? -1) - (a.ai?.pertinence ?? -1) || b.score - a.score);
 
   printJobs(kept);
 
@@ -102,21 +113,25 @@ async function main() {
     const count = (list: Job[]) => list.filter((job) => job.area === area).length;
     console.log(`${area.padEnd(15)} ${count(scored)} nouvelles, ${count(kept)} retenues`);
   }
+  for (const line of describeAi(aiReport)) console.log(line);
   const inBlock = (block: ScoredJob['block']) => kept.filter((job) => job.block === block).length;
-  console.log(`Blocs : ${inBlock('top')} à voir en premier (≥ ${thresholds.top}), ${inBlock('aRegarder')} à regarder (≥ ${thresholds.aRegarder}), ${inBlock('limite')} limite (≥ ${thresholds.limite})`);
+  console.log(`Blocs : ${inBlock('top')} à voir en premier, ${inBlock('aRegarder')} à regarder, ${inBlock('limite')} limite`);
 
   // Aucune source n'a répondu : c'est un échec, même si certaines étaient simplement ignorées.
   const anySourceOk = reports.some((report) => report.status === 'ok');
   if (!anySourceOk) process.exitCode = 1;
 
   const now = new Date();
-  const mail = renderMail({ date: now, jobs: kept, sources: reports, stats, ai: null });
+  const mail = renderMail({ date: now, jobs: kept, sources: reports, stats, ai: aiReport });
   console.log(`\nObjet du mail : ${mail.subject}`);
 
   if (DRY_RUN) {
     await mkdir('out', { recursive: true });
     await writeFile(DRY_RUN_FILE, mail.html);
-    console.log(`Mode d'essai : mail écrit dans ${DRY_RUN_FILE}, rien n'est envoyé, seen.json n'est pas modifié.`);
+    // Les mêmes offres en JSON, pour comparer la note de l'IA et le score par mots-clés.
+    const rows = kept.map(({ id, title, company, area, block, score, reasons, ai, aiCapReason }) => ({ id, title, company, area, block, score, reasons, ai, aiCapReason }));
+    await writeFile(DRY_RUN_DATA_FILE, `${JSON.stringify(rows, null, 2)}\n`);
+    console.log(`Mode d'essai : mail écrit dans ${DRY_RUN_FILE} (données dans ${DRY_RUN_DATA_FILE}), rien n'est envoyé, seen.json n'est pas modifié.`);
     return;
   }
 

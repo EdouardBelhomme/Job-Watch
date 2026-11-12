@@ -68,6 +68,36 @@ export interface JobSource {
   fetchJobs(ctx: FetchContext): Promise<Job[]>;
 }
 
+/** Fiche d'évaluation d'une offre par l'IA, après validation (src/aiSchema.ts). */
+export interface AiAssessment {
+  /** Modèle qui a produit la fiche. */
+  model: string;
+  /** Pertinence pour le profil, de 0 à 10. */
+  pertinence: number;
+  niveau: 'junior_accepte' | 'intermediaire' | 'senior' | 'non_precise';
+  anneesExperience: number | null;
+  langue: 'anglais_suffisant' | 'suedois_requis' | 'suedois_apprecie' | 'francais' | 'non_precise';
+  employeur: 'entreprise_finale' | 'esn' | 'cabinet_placement' | 'non_precise';
+  stack: string[];
+  modeTravail: 'sur_site' | 'hybride' | 'teletravail_complet' | 'non_precise';
+  /** Deux phrases en français. */
+  resume: string;
+}
+
+/** Bilan de l'étage IA pour une exécution : résumé en console et pied du mail. */
+export interface AiReport {
+  /** Offres évaluées, par modèle. */
+  byModel: Record<string, number>;
+  /** Offres restées sur le score par mots-clés. */
+  keywordOnly: number;
+  /** Parmi elles, offres dont la source interdit l'envoi à une IA. */
+  forbidden: number;
+  /** Requêtes HTTP émises, tentatives comprises. */
+  requests: number;
+  /** Incidents : 429, modèle abandonné, réponses écartées, budget atteint… */
+  notes: string[];
+}
+
 /** Bloc du mail. */
 export type Block = 'top' | 'aRegarder' | 'limite';
 
@@ -77,14 +107,18 @@ export interface ScoredJob extends Job {
   reasons: string[];
   /** Étiquettes de stack et de niveau des règles appliquées (« TypeScript », « junior »…). */
   tags: string[];
-  /** Résumé en deux phrases en français, rempli par l'étage IA. Sans lui, le mail montre un extrait. */
-  summary?: string;
+  /** Évaluation de l'IA quand elle a répondu pour cette offre. Sans elle, le mail montre un extrait. */
+  ai?: AiAssessment;
+  /** Pourquoi l'offre a été retirée du premier bloc malgré la note de l'IA (« senior », « suédois requis »). */
+  aiCapReason?: string;
   /** Étiquettes d'information (« suédois requis », « télétravail complet »…). */
   flags: string[];
   /** Intitulé hors sujet (commercial, stage, alternance…). */
   excluded: boolean;
+  /** Intitulé senior, lead ou architecte d'après les mots-clés. */
+  seniorTitle: boolean;
   /** Au moins une règle d'entrée déclenchée : stack ou intitulé de développeur. */
   eligible: boolean;
-  /** Bloc du mail, ou null si l'offre n'est pas retenue (exclue, non éligible ou sous le seuil). */
+  /** Bloc du mail, ou null si l'offre n'est pas retenue (exclue, non éligible ou sous le seuil). Décidé par les mots-clés, puis par l'IA quand elle a répondu. */
   block: Block | null;
 }

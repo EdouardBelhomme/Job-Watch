@@ -53,5 +53,5 @@ export function scoreJob(job: Job): ScoredJob {
   const flags = flagRules.filter((f) => f.pattern.test(full)).map((f) => f.flag);
   const block = excluded || !eligible ? null : blockOf(score);
 
-  return { ...job, score, reasons, tags, flags, excluded, eligible, block };
+  return { ...job, score, reasons, tags, flags, excluded, seniorTitle, eligible, block };
 }

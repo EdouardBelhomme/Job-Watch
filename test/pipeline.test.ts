@@ -11,7 +11,7 @@ import { scoreJob } from '../src/score.js';
 import { isSeen, loadSeen, saveSeen, seenKeys, updateSeen } from '../src/seen.js';
 import { parseRecipient, sendMail } from '../src/send.js';
 import { toJob as jobtechToJob } from '../src/sources/jobtech.js';
-import type { Job, SourceReport } from '../src/types.js';
+import type { AiAssessment, Job, SourceReport } from '../src/types.js';
 import { canonicalUrl, cleanUrl, isAdPage, pickAdUrl } from '../src/url.js';
 
 // Chaque offre factice a son propre lien d'annonce, dérivé de son identifiant.
@@ -151,7 +151,7 @@ test('mail : trois blocs, Bordeaux avant Stockholm, pied technique, contenu éch
   assert.match(mail.html, /Frontend &lt;script&gt;/);
   assert.doesNotMatch(mail.html, /href="javascript:/);
   for (const tag of ['TypeScript', 'CDI', '45 000 kr', 'hybride', 'suédois requis']) assert.ok(mail.html.includes(`>${tag}</span>`), tag);
-  assert.match(mail.html, /Score \d+ · TypeScript \(\+4\)/);
+  assert.match(mail.html, /mots-clés \d+ : TypeScript \(\+4\)/);
   assert.match(mail.html, /jobtech : 205 offres/);
   assert.match(mail.html, /Knowit \(teamtailor\) : HTTP 503/);
   assert.match(mail.html, /jobtech-links : EN ERREUR — HTTP 500/);
@@ -168,11 +168,13 @@ test('mail : extrait coupé sur un mot, résumé de l’IA prioritaire', () => {
   assert.ok(cut.length <= 101 && cut.endsWith('…') && !cut.includes('  '));
   assert.equal(escapeHtml(`a<b>&"'`), 'a&lt;b&gt;&amp;&quot;&#39;');
 
-  const withSummary = { ...scoreJob(job({ description: 'TypeScript. Texte original.' })), summary: 'Résumé en français.' };
-  const html = renderMail({ date: new Date(), jobs: [withSummary], sources: [], stats, ai: 'gemini-test' }).html;
+  const ai: AiAssessment = { model: 'gemini-test', pertinence: 8, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['TypeScript'], modeTravail: 'hybride', resume: 'Résumé en français. Junior accepté.' };
+  const withSummary = { ...scoreJob(job({ description: 'TypeScript. Texte original.' })), ai };
+  const report = { byModel: { 'gemini-test': 1 }, keywordOnly: 0, forbidden: 0, requests: 1, notes: [] };
+  const html = renderMail({ date: new Date(), jobs: [withSummary], sources: [], stats, ai: report }).html;
   assert.match(html, /Résumé en français\./);
   assert.doesNotMatch(html, /Texte original/);
-  assert.match(html, /IA : gemini-test\./);
+  assert.match(html, /IA : gemini-test \(1 offres\) ; 1 requête\(s\)\./);
 });
 
 test('envoi : un seul destinataire', () => {
@@ -309,12 +311,12 @@ test('mail : le bloc « Limite » tient en une ligne par offre, les autres blocs
 
   assert.match(detailedPart, /Texte détaillé/);
   assert.ok(detailedPart.includes('>CDI</span>') && detailedPart.includes('>Temps plein</span>'));
-  assert.match(detailedPart, /Score 15 · TypeScript/);
+  assert.match(detailedPart, /mots-clés 15 : TypeScript/);
 
   const row = limitPart.slice(limitPart.indexOf('Systemutvecklare Sparx') - 200, limitPart.indexOf('Détails techniques'));
   assert.match(row, /<a href="https:\/\/arbetsformedlingen\.se\/platsbanken\/annonser\/jobtech-21"[^>]*>Systemutvecklare Sparx<\/a>/);
   assert.match(row, /Soros Consulting AB · Solna/);
-  assert.match(row, /score 3/);
+  assert.match(row, /mots-clés 3/);
   assert.doesNotMatch(row, /Texte du bloc limite|CDI|hybride|Développeur \(\+2\)/);
   assert.equal(row.split('<tr>').length - 1, 1, 'une seule ligne de tableau');
 });
