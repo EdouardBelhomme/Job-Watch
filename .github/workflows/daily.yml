@@ -2,9 +2,10 @@ name: Veille quotidienne
 
 on:
   schedule:
-    # 08:00 heure de Paris (et de Stockholm), été comme hiver.
-    # À la minute 00, GitHub peut lancer l'exécution avec un peu de retard.
-    - cron: '35 14 * * *'
+    # Test 1 : UTC classique, soit 15h40 à Paris.
+    - cron: '40 14 * * *'
+    # Test 2 : avec fuseau, 15h50 à Paris.
+    - cron: '50 15 * * *'
       timezone: 'Europe/Paris'
   workflow_dispatch:
 
