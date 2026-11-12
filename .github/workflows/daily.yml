@@ -2,11 +2,8 @@ name: Veille quotidienne
 
 on:
   schedule:
-    # Test 1 : UTC classique, soit 15h40 à Paris.
-    - cron: '40 14 * * *'
-    # Test 2 : avec fuseau, 15h50 à Paris.
-    - cron: '50 15 * * *'
-      timezone: 'Europe/Paris'
+    # 06:55 UTC = 07:55 à Paris/Stockholm en hiver, 08:55 en été.
+    - cron: '55 6 * * *'
   workflow_dispatch:
 
 # Nécessaire pour que le workflow puisse commiter data/seen.json.
