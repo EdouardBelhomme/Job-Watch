@@ -123,12 +123,16 @@ function tagsOf(job: ScoredJob): string {
 /** Note de l'IA et score par mots-clés côte à côte, pour comparer les deux. */
 function scoresOf(job: ScoredJob): string {
   if (!job.ai) return `mots-clés ${job.score}`;
-  const cap = job.aiCapReason ? `, hors premier bloc : ${job.aiCapReason}` : '';
-  return `IA ${job.ai.pertinence}/10${cap} · mots-clés ${job.score}`;
+  const note = job.aiNote ?? job.ai.pertinence;
+  const details = [
+    job.aiCapReason ? `${job.ai.pertinence} avant plafond : ${job.aiCapReason}` : null,
+    job.aiTopExclusion ? `hors premier bloc : ${job.aiTopExclusion}` : null,
+  ].filter(Boolean);
+  return `IA ${note}/10${details.length ? ` (${details.join(' ; ')})` : ''} · mots-clés ${job.score}`;
 }
 
 /** Ordre dans un bloc : les offres notées par l'IA d'abord, par pertinence, puis par score de mots-clés. */
-const byRelevance = (a: ScoredJob, b: ScoredJob) => (b.ai?.pertinence ?? -1) - (a.ai?.pertinence ?? -1) || b.score - a.score;
+const byRelevance = (a: ScoredJob, b: ScoredJob) => (b.aiNote ?? -1) - (a.aiNote ?? -1) || b.score - a.score;
 
 /** Intitulé cliquable. Seuls les liens http(s) deviennent des liens. */
 function titleHtml(job: ScoredJob, size: number): string {
@@ -153,11 +157,15 @@ ${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <sp
 
 function jobHtml(job: ScoredJob): string {
   const title = titleHtml(job, 16);
-  const summary = job.ai
-    ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.ai.resume)}</div>`
+  // Citation de l'annonce qui justifie le niveau, dans sa langue d'origine.
+  const evidence = job.ai?.preuveNiveau
+    ? `<div style="margin-top:3px;color:#6b7280;font-size:12px;line-height:1.4">Niveau, d'après l'annonce : «&nbsp;${escapeHtml(job.ai.preuveNiveau)}&nbsp;»</div>`
+    : '';
+  const summary = job.ai?.resume
+    ? `<div style="margin-top:4px;color:#111827;font-size:14px;line-height:1.4">${escapeHtml(job.ai.resume)}</div>${evidence}`
     : job.description.trim()
-      ? `<div style="margin-top:4px;color:#4b5563;font-size:14px;line-height:1.4;font-style:italic">${escapeHtml(excerpt(job.description))}</div>`
-      : '';
+      ? `<div style="margin-top:4px;color:#4b5563;font-size:14px;line-height:1.4;font-style:italic">${escapeHtml(excerpt(job.description))}</div>${evidence}`
+      : evidence;
   const tags = tagsOf(job);
   const others = otherTitlesOf(job);
   return `<tr><td style="padding:12px 0;border-bottom:1px solid #e5e7eb">
@@ -205,10 +213,11 @@ function footerLines(input: MailInput): string[] {
   );
   lines.push(`Offres déjà connues écartées : ${stats.alreadySent}.`);
   lines.push(`Seuils par mots-clés : à voir en premier ≥ ${thresholds.top}, à regarder ≥ ${thresholds.aRegarder}, limite ≥ ${thresholds.limite}.`);
-  if (input.jobs.some((job) => job.ai)) {
+  if (input.jobs.some((job) => job.ai) || stats.aiDropped > 0) {
     const t = aiConfig.thresholds;
-    lines.push(`Seuils de l'IA (pertinence sur 10) : à voir en premier ≥ ${t.top}, à regarder ≥ ${t.aRegarder}, limite ≥ ${t.limite}.`);
+    lines.push(`Seuils de l'IA (note sur 10) : à voir en premier ≥ ${t.top}, à regarder ≥ ${t.aRegarder}, limite ≥ ${t.limite} ; note plafonnée à ${aiConfig.cap.maxNote} si suédois requis, senior ou ${aiConfig.cap.minYears} ans d'expérience et plus.`);
   }
+  if (stats.aiDropped > 0) lines.push(`${plural(stats.aiDropped, 'offre écartée', 'offres écartées')} par l'IA (note inférieure à ${aiConfig.thresholds.limite}).`);
   lines.push(...describeAi(input.ai));
   return lines;
 }

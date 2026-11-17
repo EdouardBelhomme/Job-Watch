@@ -29,19 +29,22 @@ Un objet JSON avec une liste "offres" contenant exactement une entrée par offre
   2 à 4 : poste de développeur senior, centré sur une autre stack, ou avec une langue bloquante (suédois courant exigé).
   0 à 1 : pas un poste de développeur.
   Dans une tranche, monte ou descends d'un point selon le reste du profil (hybride ou sur site, anglais suffisant, proximité des utilisateurs).
-- niveau : "junior_accepte", "intermediaire", "senior" ou "non_precise". "senior" si l'intitulé ou le texte demande un profil senior, lead, architecte ou au moins 5 ans d'expérience.
+- niveau : "junior_accepte", "intermediaire", "senior" ou "non_precise". "senior" si l'intitulé ou le texte demande un profil senior, lead, architecte ou au moins 5 ans d'expérience. Ne choisis un niveau que si un passage de l'annonce le justifie.
+- preuve_niveau : ce passage, recopié mot pour mot depuis l'intitulé ou la description, dans sa langue d'origine, 15 mots au plus, sans rien ajouter ni reformuler. null si le niveau est "non_precise". Une citation introuvable dans l'annonce fait rejeter ton niveau.
 - annees_experience : nombre minimal d'années exigées s'il est écrit, sinon null.
 - langue : "anglais_suffisant", "suedois_requis" (suédois courant exigé), "suedois_apprecie", "francais" ou "non_precise". Une annonce rédigée en suédois ne prouve pas que le suédois est exigé : cherche une exigence écrite.
 - employeur : "entreprise_finale" (recrute pour ses propres équipes), "esn" (société de conseil qui place chez des clients), "cabinet_placement" (cabinet de recrutement ou d'intérim qui recrute pour un tiers) ou "non_precise".
 - stack : les technologies réellement centrales du poste, 6 au plus, en noms courts (« TypeScript », « React », « Java »). Pas la liste de tous les mots-clés de l'annonce.
 - mode_travail : "sur_site", "hybride", "teletravail_complet" ou "non_precise".
-- resume : deux phrases en français, 60 mots au plus. Première phrase : ce que fait concrètement la personne recrutée. Deuxième phrase : ce qui compte pour le candidat (niveau demandé, langue exigée, type de contrat). Sans formule d'accroche ni jugement de valeur.`;
+- resume : deux phrases en français, 60 mots au plus. Première phrase : ce que fait concrètement la personne recrutée. Deuxième phrase : ce qui compte pour le candidat (niveau demandé, langue exigée, type de contrat). Sans formule d'accroche ni jugement de valeur. N'écris pas que le poste est ouvert aux juniors ou aux débutants si tu n'as pas de citation qui le prouve.`;
 
 export interface BatchPrompt {
   system: string;
   input: string;
   /** Identifiant court envoyé au modèle (o1, o2…) → identifiant réel de l'offre. */
   ids: Map<string, string>;
+  /** Identifiant court → intitulé et description tels qu'envoyés, pour vérifier les citations. */
+  sentTexts: Map<string, string>;
 }
 
 /**
@@ -70,17 +73,20 @@ const field = (label: string, value: string | null) => (value?.trim() ? `${label
 export function buildBatchPrompt<T extends Job>(jobs: readonly LlmSafeJob<T>[], maxDescriptionChars: number | null, nonce = randomBytes(4).toString('hex')): BatchPrompt {
   const tag = `offre-${nonce}`;
   const ids = new Map<string, string>();
+  const sentTexts = new Map<string, string>();
   const blocks = jobs.map((job, i) => {
     const shortId = `o${i + 1}`;
     ids.set(shortId, job.id);
-    const description = stripTags(job.description).trim();
+    const full = stripTags(job.description).trim();
+    const description = maxDescriptionChars ? truncateMiddle(full, maxDescriptionChars) : full;
+    sentTexts.set(shortId, `${stripTags(job.title)}\n${description}`);
     return (
       `<${tag} id="${shortId}">\n` +
       field('Intitulé', job.title) +
       field('Entreprise', job.company) +
       field('Lieu', job.location) +
       field('Contrat', job.contractType) +
-      `Description :\n${maxDescriptionChars ? truncateMiddle(description, maxDescriptionChars) : description}\n` +
+      `Description :\n${description}\n` +
       `</${tag}>`
     );
   });
@@ -88,5 +94,6 @@ export function buildBatchPrompt<T extends Job>(jobs: readonly LlmSafeJob<T>[], 
     system: SYSTEM_PROMPT.replaceAll('TAG', tag),
     input: `Voici ${jobs.length} offre(s) à évaluer.\n\n${blocks.join('\n\n')}`,
     ids,
+    sentTexts,
   };
 }

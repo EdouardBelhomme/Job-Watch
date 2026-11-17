@@ -72,16 +72,21 @@ export interface JobSource {
 export interface AiAssessment {
   /** Modèle qui a produit la fiche. */
   model: string;
-  /** Pertinence pour le profil, de 0 à 10. */
+  /** Pertinence pour le profil, de 0 à 10, telle que rendue par le modèle (avant plafonds). */
   pertinence: number;
+  /** Niveau retenu : celui du modèle seulement si sa citation a été retrouvée dans l'annonce. */
   niveau: 'junior_accepte' | 'intermediaire' | 'senior' | 'non_precise';
+  /** Citation exacte de l'annonce qui justifie le niveau, vérifiée dans le texte envoyé. */
+  preuveNiveau: string | null;
+  /** Niveau annoncé par le modèle quand il a été ramené à « non précisé » faute de citation vérifiable. */
+  niveauNonProuve?: 'junior_accepte' | 'intermediaire' | 'senior';
   anneesExperience: number | null;
   langue: 'anglais_suffisant' | 'suedois_requis' | 'suedois_apprecie' | 'francais' | 'non_precise';
   employeur: 'entreprise_finale' | 'esn' | 'cabinet_placement' | 'non_precise';
   stack: string[];
   modeTravail: 'sur_site' | 'hybride' | 'teletravail_complet' | 'non_precise';
-  /** Deux phrases en français. */
-  resume: string;
+  /** Deux phrases en français. Null si, une fois retirée une affirmation de niveau non prouvée, il ne reste rien. */
+  resume: string | null;
 }
 
 /** Bilan de l'étage IA pour une exécution : résumé en console et pied du mail. */
@@ -109,8 +114,12 @@ export interface ScoredJob extends Job {
   tags: string[];
   /** Évaluation de l'IA quand elle a répondu pour cette offre. Sans elle, le mail montre un extrait. */
   ai?: AiAssessment;
-  /** Pourquoi l'offre a été retirée du premier bloc malgré la note de l'IA (« senior », « suédois requis »). */
+  /** Note finale de l'IA, après plafonds : c'est elle qui décide du bloc. */
+  aiNote?: number;
+  /** Pourquoi la note a été plafonnée (« suédois requis », « senior », « 4 ans exigés »). */
   aiCapReason?: string;
+  /** Pourquoi l'offre est tenue hors du premier bloc d'après les mots-clés (« senior », « suédois requis »). */
+  aiTopExclusion?: string;
   /** Étiquettes d'information (« suédois requis », « télétravail complet »…). */
   flags: string[];
   /** Intitulé hors sujet (commercial, stage, alternance…). */

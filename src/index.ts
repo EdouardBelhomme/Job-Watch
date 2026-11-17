@@ -1,4 +1,5 @@
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { aiConfig } from '../config/ai.js';
 import { searchConfig } from '../config/search.js';
 import { applyAssessment, assessJobs } from './assess.js';
 import { dedupe } from './dedupe.js';
@@ -65,7 +66,7 @@ function printJobs(kept: ScoredJob[]) {
       console.log(`${String(job.score).padStart(3)}  [${job.area}] (offre ${job.source} : détail non journalisé)`);
       continue;
     }
-    console.log(`${job.ai ? `IA ${String(job.ai.pertinence).padStart(2)}/10 ` : ''}${String(job.score).padStart(3)}  [${job.area}] ${job.title} — ${job.company ?? '?'} (${job.location})`);
+    console.log(`${job.ai ? `IA ${String(job.aiNote ?? job.ai.pertinence).padStart(2)}/10 ` : ''}${String(job.score).padStart(3)}  [${job.area}] ${job.title} — ${job.company ?? '?'} (${job.location})`);
     console.log(`     ${job.reasons.join(', ')}${job.flags.length ? `  | ${job.flags.join(', ')}` : ''}`);
     console.log(`     ${job.url}`);
   }
@@ -93,15 +94,17 @@ async function main() {
     excluded,
     ineligible,
     belowThreshold: scored.length - eligible.length - excluded - ineligible,
+    aiDropped: 0,
   };
 
   // L'IA n'est jamais bloquante : sans clé, sur quota ou sur réponse invalide, l'offre garde son bloc par mots-clés.
   const apiKey = process.env.GEMINI_API_KEY;
   const { assessments, report: aiReport } = await assessJobs(eligible, { client: apiKey ? geminiClient(apiKey) : null });
-  const kept = eligible
-    .map((job) => applyAssessment(job, assessments.get(job.id)))
-    .filter((job) => job.block !== null)
-    .sort((a, b) => (b.ai?.pertinence ?? -1) - (a.ai?.pertinence ?? -1) || b.score - a.score);
+  const assessed = eligible.map((job) => applyAssessment(job, assessments.get(job.id)));
+  const kept = assessed.filter((job) => job.block !== null).sort((a, b) => (b.aiNote ?? -1) - (a.aiNote ?? -1) || b.score - a.score);
+  // Notées trop bas par l'IA : pas dans le mail, mais marquées comme vues pour ne pas être renotées chaque jour.
+  const aiDropped = assessed.filter((job) => job.block === null);
+  stats.aiDropped = aiDropped.length;
 
   printJobs(kept);
 
@@ -118,6 +121,7 @@ async function main() {
     console.log(`${area.padEnd(15)} ${count(scored)} nouvelles, ${count(kept)} retenues`);
   }
   for (const line of describeAi(aiReport)) console.log(line);
+  if (stats.aiDropped > 0) console.log(`${stats.aiDropped} offre(s) écartée(s) par l'IA (note inférieure à ${aiConfig.thresholds.limite})`);
   const inBlock = (block: ScoredJob['block']) => kept.filter((job) => job.block === block).length;
   console.log(`Blocs : ${inBlock('top')} à voir en premier, ${inBlock('aRegarder')} à regarder, ${inBlock('limite')} limite`);
 
@@ -133,7 +137,7 @@ async function main() {
     await mkdir('out', { recursive: true });
     await writeFile(DRY_RUN_FILE, mail.html);
     // Les mêmes offres en JSON, pour comparer la note de l'IA et le score par mots-clés.
-    const rows = kept.map(({ id, title, company, area, block, score, reasons, ai, aiCapReason }) => ({ id, title, company, area, block, score, reasons, ai, aiCapReason }));
+    const rows = [...kept, ...aiDropped].map(({ id, title, company, area, block, score, reasons, ai, aiNote, aiCapReason, aiTopExclusion }) => ({ id, title, company, area, block, score, reasons, aiNote, aiCapReason, aiTopExclusion, ai }));
     await writeFile(DRY_RUN_DATA_FILE, `${JSON.stringify(rows, null, 2)}\n`);
     console.log(`Mode d'essai : mail écrit dans ${DRY_RUN_FILE} (données dans ${DRY_RUN_DATA_FILE}), rien n'est envoyé, seen.json n'est pas modifié.`);
     return;
@@ -163,8 +167,8 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  await saveSeen(updateSeen(seen, kept, now));
-  console.log(`Mail envoyé, ${kept.length} offres ajoutées à seen.json.`);
+  await saveSeen(updateSeen(seen, [...kept, ...aiDropped], now));
+  console.log(`Mail envoyé, ${kept.length} offres ajoutées à seen.json${aiDropped.length ? `, plus ${aiDropped.length} écartées par l'IA` : ''}.`);
   // Signal lu par le workflow : l'étape qui commite seen.json ne tourne que si le mail est parti.
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'mail_sent=true\n');
 }

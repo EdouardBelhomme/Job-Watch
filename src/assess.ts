@@ -60,6 +60,8 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
   /** Prochain instant où chaque modèle peut être appelé sans dépasser ses limites par minute. */
   const nextAllowedAt = new Map<string, number>();
   let stopped = false;
+  /** Lots refusés d'affilée par le dernier modèle de la chaîne. */
+  let lastModelFailedBatches = 0;
 
   await assessWith(0, eligible);
   return finish();
@@ -115,11 +117,12 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
       nextAllowedAt.set(model.id, startedAt + pause);
 
       if (result.ok) {
-        const { valid, rejected } = parseAssessments(result.text, [...prompt.ids.keys()], model.id);
+        const { valid, rejected } = parseAssessments(result.text, prompt.sentTexts, model.id);
         for (const [shortId, assessment] of valid) assessments.set(prompt.ids.get(shortId)!, assessment);
         report.byModel[model.id] = (report.byModel[model.id] ?? 0) + valid.size;
         // Une réponse hors schéma ou incohérente laisse les offres concernées sur les mots-clés, sans nouvel essai.
         if (rejected.length > 0) report.notes.push(`${model.id} : ${rejected.length} réponse(s) écartée(s) (${[...new Set(rejected.map((r) => r.replace(/^o\d+ : /, '')))].join(', ')})`);
+        if (isLast) lastModelFailedBatches = 0;
         return true;
       }
 
@@ -141,29 +144,59 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
         continue;
       }
       report.notes.push(`${model.id} : ${result.reason}, lot de ${batch.length} offres ${isLast ? 'laissé sur les mots-clés' : 'confié au modèle suivant'}`);
+      if (isLast && ++lastModelFailedBatches >= config.lastModelMaxFailedBatches) {
+        disabled.add(model.id);
+        report.notes.push(`${model.id} : ${lastModelFailedBatches} lots refusés d'affilée, modèle écarté pour cette exécution`);
+      }
       return false;
     }
   }
 }
 
-function aiBlock(pertinence: number, thresholds = aiConfig.thresholds): Block | null {
-  if (pertinence >= thresholds.top) return 'top';
-  if (pertinence >= thresholds.aRegarder) return 'aRegarder';
-  if (pertinence >= thresholds.limite) return 'limite';
+function aiBlock(note: number, thresholds = aiConfig.thresholds): Block | null {
+  if (note >= thresholds.top) return 'top';
+  if (note >= thresholds.aRegarder) return 'aRegarder';
+  if (note >= thresholds.limite) return 'limite';
   return null;
 }
 
+/** Raison de plafonner la note de l'IA, d'après sa propre fiche ; null s'il n'y en a pas. */
+function capReason(ai: AiAssessment, cap = aiConfig.cap): string | null {
+  const reasons = [
+    ai.langue === 'suedois_requis' ? 'suédois requis' : null,
+    ai.niveau === 'senior' ? 'senior' : null,
+    ai.anneesExperience !== null && ai.anneesExperience >= cap.minYears ? `${ai.anneesExperience} ans exigés` : null,
+  ].filter(Boolean);
+  return reasons.length > 0 ? reasons.join(', ') : null;
+}
+
 /**
- * Quand l'IA a répondu, sa pertinence décide du bloc. Une offre senior ou exigeant le suédois
- * courant ne va jamais dans « À voir en premier », que le signal vienne de l'IA ou des mots-clés.
- * Sans évaluation, l'offre garde son bloc par mots-clés.
+ * Quand l'IA a répondu, sa note décide du bloc, après deux garde-fous appliqués ici, pas par le modèle :
+ *  - la note est plafonnée (`aiConfig.cap`) si la fiche dit « suédois requis », « senior » ou
+ *    au moins 3 ans d'expérience exigés ;
+ *  - une offre que les mots-clés voient senior ou exigeant le suédois courant ne va pas dans
+ *    « À voir en premier », même si l'IA ne le relève pas.
+ * Sous `thresholds.limite`, le bloc est null : l'offre n'est pas envoyée. Sans évaluation,
+ * l'offre garde son bloc par mots-clés.
  */
-export function applyAssessment(job: ScoredJob, assessment: AiAssessment | undefined, thresholds = aiConfig.thresholds): ScoredJob {
+export function applyAssessment(job: ScoredJob, assessment: AiAssessment | undefined, config: Pick<typeof aiConfig, 'thresholds' | 'cap'> = aiConfig): ScoredJob {
   if (!assessment) return job;
-  let block = aiBlock(assessment.pertinence, thresholds);
-  const senior = assessment.niveau === 'senior' || job.seniorTitle;
-  const swedish = assessment.langue === 'suedois_requis' || job.flags.includes('suédois requis');
-  const capped = block === 'top' && (senior || swedish);
-  if (capped) block = 'aRegarder';
-  return { ...job, ai: assessment, block, ...(capped ? { aiCapReason: [senior ? 'senior' : null, swedish ? 'suédois requis' : null].filter(Boolean).join(', ') } : {}) };
+
+  const reason = capReason(assessment, config.cap);
+  const capped = reason !== null && assessment.pertinence > config.cap.maxNote;
+  const aiNote = capped ? config.cap.maxNote : assessment.pertinence;
+
+  let block = aiBlock(aiNote, config.thresholds);
+  const keywordSignals = [job.seniorTitle ? 'senior' : null, job.flags.includes('suédois requis') ? 'suédois requis' : null].filter(Boolean);
+  const keptOutOfTop = block === 'top' && keywordSignals.length > 0;
+  if (keptOutOfTop) block = 'aRegarder';
+
+  return {
+    ...job,
+    ai: assessment,
+    aiNote,
+    block,
+    ...(capped ? { aiCapReason: reason } : {}),
+    ...(keptOutOfTop ? { aiTopExclusion: keywordSignals.join(', ') } : {}),
+  };
 }

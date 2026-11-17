@@ -70,7 +70,27 @@ export const aiConfig = {
    */
   lastModelRetries: 1,
   maxRetryWaitMs: 35_000,
+  /**
+   * Coupe-circuit du dernier modèle : après ce nombre de lots refusés d'affilée (attente et nouvel
+   * essai compris), il est écarté pour l'exécution. Sans cela, un dernier modèle indisponible
+   * consomme tout le temps de l'étage et les lots suivants ne retentent jamais le modèle principal
+   * (constaté le 12/11/2026 : 8 minutes perdues, aucune offre notée).
+   */
+  lastModelMaxFailedBatches: 2,
 
-  /** Blocs du mail quand l'IA a noté l'offre (pertinence de 0 à 10). En dessous de `limite`, l'offre n'est pas envoyée. */
-  thresholds: { top: 8, aRegarder: 5, limite: 0 },
+  /**
+   * Blocs du mail quand l'IA a noté l'offre (note finale de 0 à 10, après plafonds).
+   * En dessous de `limite`, donc à 2 ou moins, l'offre n'est pas envoyée : elle est comptée
+   * « écartée par l'IA » dans le pied du mail et entre dans seen.json.
+   */
+  thresholds: { top: 8, aRegarder: 5, limite: 3 },
+
+  /**
+   * Plafond appliqué dans le code à la note de l'IA quand elle répond « suédois requis »,
+   * niveau « senior » ou au moins `minYears` années d'expérience exigées.
+   */
+  cap: { maxNote: 4, minYears: 3 },
+
+  /** Citation justifiant le niveau : nombre de mots au plus. */
+  maxEvidenceWords: 15,
 };

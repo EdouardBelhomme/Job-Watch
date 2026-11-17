@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { aiConfig } from '../config/ai.js';
 import { buildBatchPrompt, truncateMiddle } from '../src/aiPrompt.js';
-import { parseAssessments } from '../src/aiSchema.js';
+import { parseAssessments, verifyEvidence } from '../src/aiSchema.js';
 import { applyAssessment, assessJobs } from '../src/assess.js';
 import { geminiClient, type LlmClient, type LlmRequest, type LlmResult } from '../src/gemini.js';
 import { partitionForLlm } from '../src/llm.js';
 import { renderMail } from '../src/mail.js';
 import { scoreJob } from '../src/score.js';
+import { isSeen, updateSeen } from '../src/seen.js';
 import type { AiAssessment, Job, ScoredJob } from '../src/types.js';
 
 const job = (n: number, overrides: Partial<Job> = {}): ScoredJob =>
@@ -19,7 +20,7 @@ const job = (n: number, overrides: Partial<Job> = {}): ScoredJob =>
     title: `Frontendutvecklare ${n}`,
     company: `Bolag ${n} AB`,
     location: 'Stockholm',
-    description: `TypeScript och React. Annons nummer ${n}.`,
+    description: `TypeScript och React. Vi söker en junior utvecklare. Annons nummer ${n}.`,
     url: `https://example.com/jobs/${n}`,
     publishedAt: null,
     contractType: 'Tills vidare – Heltid',
@@ -33,6 +34,7 @@ const entry = (id: string, overrides: Record<string, unknown> = {}) => ({
   id,
   pertinence: 8,
   niveau: 'junior_accepte',
+  preuve_niveau: 'Vi söker en junior utvecklare',
   annees_experience: null,
   langue: 'anglais_suffisant',
   employeur: 'entreprise_finale',
@@ -85,7 +87,7 @@ test('IA, réponse valide : lots de 20 sur le modèle principal, la pertinence d
   assert.equal(second.block, 'limite', 'l’IA fait descendre une offre que les mots-clés plaçaient en tête');
   assert.equal(first.score, jobs[0]!.score, 'le score par mots-clés est conservé');
 
-  const html = renderMail({ date: new Date(), jobs: [first, second], sources: [], stats: { collected: 23, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0 }, ai: report }).html;
+  const html = renderMail({ date: new Date(), jobs: [first, second], sources: [], stats: { collected: 23, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 }, ai: report }).html;
   assert.match(html, /Développe les interfaces web du produit en React\./);
   assert.match(html, new RegExp(`IA 9/10 · mots-clés ${first.score} : TypeScript`));
   assert.match(html, new RegExp(`IA 3/10 · mots-clés ${second.score}`));
@@ -122,7 +124,7 @@ test('IA, réponse hors schéma : seules les offres concernées retombent sur le
   assert.deepEqual(applyAssessment(jobs[1]!, assessments.get('jobtech:2')), jobs[1]);
 
   for (const text of ['pas du json', '{"offres": "non"}', '[]', '']) {
-    assert.equal(parseAssessments(text, ['o1'], 'm').valid.size, 0, text);
+    assert.equal(parseAssessments(text, new Map([['o1', '']]), 'm').valid.size, 0, text);
   }
 });
 
@@ -218,8 +220,9 @@ test('IA, température et grille : température 0 envoyée, grille de notation d
 });
 
 test('IA, étiquettes : les alertes des mots-clés restent affichées quand l’IA ne les voit pas', () => {
-  const vague: AiAssessment = { model: GEMMA, pertinence: 6, niveau: 'non_precise', anneesExperience: null, langue: 'non_precise', employeur: 'non_precise', stack: ['React'], modeTravail: 'non_precise', resume: 'Résumé de deux phrases. Suffisamment long.' };
-  const render = (j: ScoredJob, ai: AiAssessment) => renderMail({ date: new Date(), jobs: [applyAssessment(j, ai)], sources: [], stats: { collected: 1, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0 }, ai: null }).html;
+  const vague: AiAssessment = { model: GEMMA, pertinence: 6, niveau: 'non_precise', anneesExperience: null, langue: 'non_precise', employeur: 'non_precise', stack: ['React'], modeTravail: 'non_precise', preuveNiveau: null, resume: 'Résumé de deux phrases. Suffisamment long.' };
+  // Bloc détaillé imposé : ce test porte sur les étiquettes, pas sur le classement.
+  const render = (j: ScoredJob, ai: AiAssessment) => renderMail({ date: new Date(), jobs: [{ ...applyAssessment(j, ai), block: 'aRegarder' }], sources: [], stats: { collected: 1, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 }, ai: null }).html;
   const count = (html: string, tag: string) => html.split(`>${tag}</span>`).length - 1;
 
   // Cas réel Academic Work : mots-clés « suédois courant demandé », IA « langue non précisée ».
@@ -264,7 +267,7 @@ test('IA, clé absente : aucun appel, le mail part avec les mots-clés', async (
   assert.equal(assessments.size, 0);
   assert.deepEqual(report, { byModel: {}, keywordOnly: 2, forbidden: 0, requests: 0, notes: ['GEMINI_API_KEY absente : aucun appel'] });
   const kept = jobs.map((j) => applyAssessment(j, assessments.get(j.id)));
-  const html = renderMail({ date: new Date(), jobs: kept, sources: [], stats: { collected: 2, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0 }, ai: report }).html;
+  const html = renderMail({ date: new Date(), jobs: kept, sources: [], stats: { collected: 2, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 }, ai: report }).html;
   assert.match(html, /IA : repli sur les mots-clés \(2 offres\) ; 0 requête\(s\)\./);
   assert.match(html, /GEMINI_API_KEY absente/);
   assert.match(html, /mots-clés \d+ : TypeScript/);
@@ -290,19 +293,18 @@ test('IA, offre llmAllowed=false : jamais dans une requête, même si le modèle
   assert.deepEqual(partitionForLlm(jobs).eligible.map((j) => j.id), ['jobtech:1']);
 });
 
-test('IA : une offre senior ou exigeant le suédois courant ne va pas dans « À voir en premier »', () => {
-  const base: AiAssessment = { model: PRIMARY, pertinence: 9, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['React'], modeTravail: 'hybride', resume: 'Résumé de deux phrases. Suffisamment long.' };
+test('IA : une offre que les mots-clés voient senior ou exigeant le suédois ne va pas dans « À voir en premier »', () => {
+  const base: AiAssessment = { model: PRIMARY, pertinence: 9, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['React'], modeTravail: 'hybride', preuveNiveau: null, resume: 'Résumé de deux phrases. Suffisamment long.' };
 
   assert.equal(applyAssessment(job(1), base).block, 'top');
-  assert.equal(applyAssessment(job(1), { ...base, niveau: 'senior' }).block, 'aRegarder');
-  assert.equal(applyAssessment(job(1), { ...base, langue: 'suedois_requis' }).block, 'aRegarder');
-  // Même si l'IA ne le voit pas : intitulé senior ou suédois courant repérés par les mots-clés.
+  // L'IA ne le voit pas, les mots-clés si : la note reste, le bloc descend d'un cran.
   const seniorTitle = applyAssessment(job(1, { title: 'Senior Frontendutvecklare' }), base);
   assert.equal(seniorTitle.block, 'aRegarder');
-  assert.equal(seniorTitle.aiCapReason, 'senior');
-  assert.equal(applyAssessment(job(1, { description: 'React. Flytande svenska krävs.' }), base).aiCapReason, 'suédois requis');
-  // Les seuils : 8 et plus, 5 à 7, en dessous.
-  assert.deepEqual([10, 8, 7, 5, 4, 0].map((pertinence) => applyAssessment(job(1), { ...base, pertinence }).block), ['top', 'top', 'aRegarder', 'aRegarder', 'limite', 'limite']);
+  assert.equal(seniorTitle.aiNote, 9);
+  assert.equal(seniorTitle.aiTopExclusion, 'senior');
+  assert.equal(applyAssessment(job(1, { description: 'React. Flytande svenska krävs.' }), base).aiTopExclusion, 'suédois requis');
+  // Les seuils : 8 et plus, 5 à 7, 3 à 4, puis non envoyée.
+  assert.deepEqual([10, 8, 7, 5, 4, 3, 2, 0].map((pertinence) => applyAssessment(job(1), { ...base, pertinence }).block), ['top', 'top', 'aRegarder', 'aRegarder', 'limite', 'limite', null, null]);
 });
 
 test('IA, sécurité : le texte d’une annonce ne peut ni fermer sa balise ni imposer sa note', async () => {
@@ -323,4 +325,130 @@ test('IA, sécurité : le texte d’une annonce ne peut ni fermer sa balise ni i
   const { client } = fakeClient((request) => answer(request, () => ({ pertinence: 10 })));
   const { assessments } = await assessJobs([hostile], { client, ...noWait });
   assert.equal(applyAssessment(hostile, assessments.get(hostile.id)).block, 'aRegarder');
+});
+
+const STATS = { collected: 0, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 };
+
+test('IA, plafonds : note limitée à 4 si suédois requis, senior ou 3 ans d’expérience et plus', () => {
+  const base: AiAssessment = { model: SECOND, pertinence: 7, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'esn', stack: ['Java', 'React'], modeTravail: 'non_precise', preuveNiveau: null, resume: 'Résumé de deux phrases. Suffisamment long.' };
+  const apply = (ai: Partial<AiAssessment>) => applyAssessment(job(1), { ...base, ...ai });
+
+  assert.deepEqual([apply({}).aiNote, apply({}).block, apply({}).aiCapReason], [7, 'aRegarder', undefined]);
+  // Cas réels du 12/11 : « Java Developer – Digital Banking » (5, suédois requis), Råsta Lake Systems (5, senior).
+  assert.deepEqual([apply({ langue: 'suedois_requis' }).aiNote, apply({ langue: 'suedois_requis' }).aiCapReason], [4, 'suédois requis']);
+  assert.deepEqual([apply({ niveau: 'senior' }).aiNote, apply({ niveau: 'senior' }).block], [4, 'limite']);
+  assert.deepEqual([apply({ anneesExperience: 3 }).aiNote, apply({ anneesExperience: 3 }).aiCapReason], [4, '3 ans exigés']);
+  assert.equal(apply({ anneesExperience: 2 }).aiNote, 7, '2 ans : pas de plafond');
+  assert.equal(apply({ niveau: 'senior', langue: 'suedois_requis', anneesExperience: 10 }).aiCapReason, 'suédois requis, senior, 10 ans exigés');
+  // Une note déjà sous le plafond n'est ni relevée ni annotée.
+  const low = apply({ pertinence: 3, niveau: 'senior' });
+  assert.deepEqual([low.aiNote, low.aiCapReason, low.ai?.pertinence], [3, undefined, 3]);
+
+  // Le mail indique la note d'origine, dans le bloc détaillé comme dans la ligne compacte.
+  const capped = apply({ pertinence: 9, langue: 'suedois_requis' });
+  assert.equal(capped.block, 'limite');
+  const html = renderMail({ date: new Date(), jobs: [capped, { ...capped, id: 'jobtech:2', block: 'aRegarder' }], sources: [], stats: STATS, ai: null }).html;
+  assert.equal(html.split('IA 4/10 (9 avant plafond : suédois requis) · mots-clés').length - 1, 2);
+});
+
+test('IA, preuve du niveau : la citation doit figurer dans l’annonce envoyée, sinon le niveau repasse à « non précisé »', async () => {
+  const text = 'Senior Frontendutvecklare\nVi söker dig som är nyexaminerad eller har   några års erfarenhet.\nGoda kunskaper i React.';
+  assert.equal(verifyEvidence('  NYEXAMINERAD eller har några års erfarenhet ', text), 'NYEXAMINERAD eller har några års erfarenhet', 'casse et espaces ignorés');
+  assert.equal(verifyEvidence('« Senior Frontendutvecklare »', text), 'Senior Frontendutvecklare', 'l’intitulé fait partie de l’annonce');
+  assert.equal(verifyEvidence('Vi söker en junior utvecklare', text), null, 'citation inventée');
+  assert.equal(verifyEvidence(null, text), null);
+  assert.equal(verifyEvidence('', text), null);
+  assert.equal(verifyEvidence(Array(16).fill('React').join(' '), `x\n${Array(16).fill('React').join(' ')}`), null, 'plus de 15 mots');
+
+  const jobs = [
+    job(1), // citation exacte
+    job(2), // citation inventée, résumé qui affirme « juniors »
+    job(3), // pas de citation
+    job(4, { description: `TypeScript och React. ${'utfyllnad '.repeat(900)}Du är junior utvecklare.${' utfyllnad'.repeat(900)} Slut.` }), // preuve dans le passage coupé pour Gemma
+    job(5), // « senior » sans preuve : pas de plafond
+  ];
+  const reply = (request: LlmRequest): LlmResult => ({
+    ok: true,
+    totalTokens: 100,
+    text: JSON.stringify({
+      offres: idsIn(request).map((id) => {
+        const own = request.input.split(`id="${id}">`)[1]!.split('</offre-')[0]!;
+        const n = Number(/Annons nummer (\d)/.exec(own)?.[1] ?? 4);
+        if (n === 1) return entry(id, { preuve_niveau: 'vi söker en JUNIOR utvecklare' });
+        if (n === 2) return entry(id, { preuve_niveau: 'Öppet för nyexaminerade', resume: 'Développe des interfaces React pour le produit. Poste ouvert aux juniors, en CDI.' });
+        if (n === 3) return entry(id, { preuve_niveau: null, resume: 'Poste idéal pour un débutant.' });
+        if (n === 5) return entry(id, { niveau: 'senior', preuve_niveau: 'Minst tio års erfarenhet krävs', pertinence: 7 });
+        return entry(id, { preuve_niveau: 'Du är junior utvecklare' });
+      }),
+    }),
+  });
+
+  let run = fakeClient(reply);
+  let { assessments } = await assessJobs(jobs, { client: run.client, ...noWait });
+  const [proven, invented, missing, inFullText, senior] = jobs.map((j) => assessments.get(j.id)) as [AiAssessment, AiAssessment, AiAssessment, AiAssessment, AiAssessment];
+
+  assert.deepEqual([proven.niveau, proven.preuveNiveau, proven.niveauNonProuve], ['junior_accepte', 'vi söker en JUNIOR utvecklare', undefined]);
+  assert.deepEqual([invented.niveau, invented.preuveNiveau, invented.niveauNonProuve], ['non_precise', null, 'junior_accepte']);
+  assert.equal(invented.resume, 'Développe des interfaces React pour le produit.', 'la phrase qui affirme « juniors » est retirée');
+  assert.deepEqual([missing.niveau, missing.niveauNonProuve, missing.resume], ['non_precise', 'junior_accepte', null]);
+  assert.equal(inFullText.niveau, 'junior_accepte', 'description complète : la citation est retrouvée');
+  assert.deepEqual([senior.niveau, senior.niveauNonProuve], ['non_precise', 'senior']);
+  assert.equal(applyAssessment(jobs[4]!, senior).aiNote, 7, 'pas de plafond « senior » sans preuve');
+
+  // Sur Gemma, la description est coupée au milieu : la même citation n'est plus dans le texte envoyé.
+  run = fakeClient(reply);
+  ({ assessments } = await assessJobs([jobs[3]!], { client: run.client, config: { ...aiConfig, models: [aiConfig.models[2]!] }, ...noWait }));
+  assert.ok(!run.requests[0]!.input.includes('Du är junior utvecklare'));
+  assert.equal(assessments.get('jobtech:4')!.niveau, 'non_precise');
+
+  // Mail : citation en petit sous le résumé, dans sa langue ; pas d'étiquette « junior accepté » sans preuve ;
+  // sans résumé restant, l'extrait de l'annonce est affiché.
+  const html = renderMail({ date: new Date(), jobs: [proven, invented, missing].map((ai, i) => ({ ...applyAssessment(jobs[i]!, ai), block: 'aRegarder' as const })), sources: [], stats: STATS, ai: null }).html;
+  assert.match(html, /CDI\.<\/div><div[^>]*font-size:12px[^>]*>Niveau, d'après l'annonce : «&nbsp;vi söker en JUNIOR utvecklare&nbsp;»<\/div>/);
+  assert.equal(html.split("Niveau, d'après l'annonce").length - 1, 1);
+  assert.equal(html.split('>junior accepté</span>').length - 1, 1);
+  assert.doesNotMatch(html, /Poste idéal pour un débutant|ouvert aux juniors, en CDI/);
+  assert.match(html, /font-style:italic">TypeScript och React\. Vi söker en junior utvecklare\. Annons nummer 3\./);
+});
+
+test('IA, offres écartées : note finale de 2 ou moins non envoyée, inscrite dans seen.json, comptée dans le pied', () => {
+  assert.equal(aiConfig.thresholds.limite, 3);
+  const ai = (pertinence: number): AiAssessment => ({ model: SECOND, pertinence, niveau: 'non_precise', anneesExperience: null, langue: 'non_precise', employeur: 'non_precise', stack: ['PLC'], modeTravail: 'sur_site', preuveNiveau: null, resume: 'Résumé de deux phrases. Suffisamment long.' });
+  const assessed = [applyAssessment(job(1), ai(6)), applyAssessment(job(2), ai(3)), applyAssessment(job(3), ai(2)), applyAssessment(job(4), ai(0)), job(5)];
+
+  const kept = assessed.filter((j) => j.block !== null);
+  const dropped = assessed.filter((j) => j.block === null);
+  assert.deepEqual(kept.map((j) => j.id), ['jobtech:1', 'jobtech:2', 'jobtech:5'], 'l’offre sans note de l’IA garde son bloc par mots-clés');
+  assert.deepEqual(dropped.map((j) => j.id), ['jobtech:3', 'jobtech:4']);
+
+  const mail = renderMail({ date: new Date(), jobs: kept, sources: [], stats: { ...STATS, aiDropped: dropped.length }, ai: null });
+  assert.match(mail.html, /2 offres écartées par l&#39;IA \(note inférieure à 3\)\./);
+  assert.match(mail.subject, /^3 offres/);
+  for (const hidden of ['Frontendutvecklare 3', 'Frontendutvecklare 4']) assert.ok(!mail.html.includes(hidden), hidden);
+  assert.doesNotMatch(renderMail({ date: new Date(), jobs: kept, sources: [], stats: STATS, ai: null }).html, /écartées? par l/);
+
+  // Comme dans src/index.ts : les offres écartées entrent dans seen.json avec les offres envoyées.
+  const seen = updateSeen({}, [...kept, ...dropped], new Date('2026-11-12T07:00:00Z'));
+  for (const j of assessed) assert.equal(isSeen(seen, j), true, j.id);
+});
+
+test('IA, coupe-circuit : un dernier modèle indisponible ne consomme pas tout l’étage', async () => {
+  // Cas réel du 12/11 : 503 sur les deux Gemini pour le lot 1, puis Gemma en 503 sur chaque sous-lot.
+  const jobs = Array.from({ length: 40 }, (_, i) => job(i + 1));
+  let primaryCalls = 0;
+  const waits: number[] = [];
+  const { client, requests } = fakeClient((request) => {
+    if (request.model === GEMMA) return busy;
+    if (request.model === PRIMARY) return ++primaryCalls === 1 ? busy : answer(request);
+    return busy;
+  });
+
+  const { assessments, report } = await assessJobs(jobs, { client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
+
+  // Lot 1 : deux sous-lots Gemma refusés (deux essais chacun), puis Gemma est écarté. Lot 2 : le principal est retenté.
+  assert.deepEqual(requests.map((r) => [r.model, idsIn(r).length]), [[PRIMARY, 20], [SECOND, 20], [GEMMA, 3], [GEMMA, 3], [GEMMA, 3], [GEMMA, 3], [PRIMARY, 20]]);
+  assert.equal(waits.filter((ms) => ms === 30_000).length, 2);
+  assert.equal(assessments.size, 20);
+  assert.equal(report.keywordOnly, 20);
+  assert.match(report.notes.join('\n'), /2 lots refusés d'affilée, modèle écarté/);
 });

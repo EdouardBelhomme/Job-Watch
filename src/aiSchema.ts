@@ -1,3 +1,4 @@
+import { aiConfig } from '../config/ai.js';
 import type { AiAssessment } from './types.js';
 
 export const NIVEAUX = ['junior_accepte', 'intermediaire', 'senior', 'non_precise'] as const;
@@ -17,6 +18,7 @@ export const responseSchema = {
           id: { type: 'string', description: "Identifiant de l'offre, recopié tel quel." },
           pertinence: { type: 'integer', minimum: 0, maximum: 10 },
           niveau: { type: 'string', enum: NIVEAUX },
+          preuve_niveau: { type: ['string', 'null'], description: "Citation exacte de l'annonce, 15 mots au plus, qui justifie le niveau. null si le niveau est non_precise." },
           annees_experience: { type: ['integer', 'null'], description: "Années d'expérience exigées, null si non indiqué." },
           langue: { type: 'string', enum: LANGUES },
           employeur: { type: 'string', enum: EMPLOYEURS },
@@ -24,7 +26,7 @@ export const responseSchema = {
           mode_travail: { type: 'string', enum: MODES_TRAVAIL },
           resume: { type: 'string', description: 'Deux phrases en français.' },
         },
-        required: ['id', 'pertinence', 'niveau', 'annees_experience', 'langue', 'employeur', 'stack', 'mode_travail', 'resume'],
+        required: ['id', 'pertinence', 'niveau', 'preuve_niveau', 'annees_experience', 'langue', 'employeur', 'stack', 'mode_travail', 'resume'],
       },
     },
   },
@@ -36,8 +38,41 @@ const isOneOf = <T extends string>(values: readonly T[], value: unknown): value 
 /** Une adresse web ou mail, ou du balisage, n'a rien à faire dans un résumé ou un nom de techno. */
 const SUSPICIOUS = /https?:|www\.|[\w.-]+@[\w-]+\.\w|<[a-z/!]/i;
 
-/** Contrôle d'une entrée. Renvoie la raison du rejet, ou l'évaluation validée. */
-function validateEntry(entry: unknown, model: string): AiAssessment | string {
+/** Forme de comparaison d'une citation et de l'annonce : casse, espaces, guillemets et tirets unifiés. */
+const comparable = (text: string) =>
+  text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201a\u2032]/g, "'")
+    .replace(/[\u201c\u201d\u201e\u00ab\u00bb]/g, '"')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+/**
+ * Citation retenue si elle tient en 15 mots et figure telle quelle dans le texte envoyé au modèle.
+ * Renvoie la citation nettoyée, ou null si elle est absente, trop longue ou introuvable.
+ */
+export function verifyEvidence(quote: unknown, sentText: string): string | null {
+  if (typeof quote !== 'string') return null;
+  // Guillemets et points de suspension ajoutés autour de la citation par le modèle.
+  const cleaned = quote.replace(/\s+/g, ' ').trim().replace(/^["'«»“”„…. ]+|["'«»“”„… ]+$/g, '');
+  if (cleaned.length < 3 || cleaned.split(' ').length > aiConfig.maxEvidenceWords) return null;
+  if (SUSPICIOUS.test(cleaned)) return null;
+  return comparable(sentText).includes(comparable(cleaned)) ? cleaned : null;
+}
+
+/** Phrases du résumé qui affirment que le poste est junior : à retirer quand ce niveau n'est pas prouvé. */
+const JUNIOR_CLAIM = /\b(juniors?|d[ée]butants?|d[ée]butantes?|jeunes? dipl[ôo]m[ée]e?s?|sans exp[ée]rience|premier emploi|premi[èe]re exp[ée]rience)\b/i;
+
+function withoutJuniorClaim(resume: string): string | null {
+  const sentences = resume.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [resume];
+  const kept = sentences.map((sentence) => sentence.trim()).filter((sentence) => sentence && !JUNIOR_CLAIM.test(sentence));
+  return kept.length > 0 ? kept.join(' ') : null;
+}
+
+/** Contrôle d'une entrée. Renvoie la raison du rejet, ou l'évaluation validée. `sentText` : l'annonce telle qu'envoyée au modèle. */
+function validateEntry(entry: unknown, model: string, sentText: string): AiAssessment | string {
   if (typeof entry !== 'object' || entry === null) return "entrée qui n'est pas un objet";
   const e = entry as Record<string, unknown>;
 
@@ -63,16 +98,23 @@ function validateEntry(entry: unknown, model: string): AiAssessment | string {
   if (resume.length < 20 || resume.length > 700) return 'résumé de longueur anormale';
   if (SUSPICIOUS.test(resume)) return 'résumé contenant un lien, une adresse ou du balisage';
 
+  // Le niveau n'est retenu que s'il s'appuie sur une citation retrouvée dans l'annonce.
+  const preuveNiveau = e.niveau === 'non_precise' ? null : verifyEvidence(e.preuve_niveau, sentText);
+  const unproven = e.niveau !== 'non_precise' && preuveNiveau === null;
+
   return {
     model,
     pertinence: e.pertinence as number,
-    niveau: e.niveau,
+    niveau: unproven ? 'non_precise' : e.niveau,
+    preuveNiveau,
+    ...(unproven ? { niveauNonProuve: e.niveau as Exclude<AiAssessment['niveau'], 'non_precise'> } : {}),
     anneesExperience: annees as number | null,
     langue: e.langue,
     employeur: e.employeur,
     stack: stack.slice(0, 6),
     modeTravail: e.mode_travail,
-    resume,
+    // Sans preuve du niveau, le résumé ne doit pas affirmer que le poste est junior.
+    resume: unproven ? withoutJuniorClaim(resume) : resume,
   };
 }
 
@@ -86,8 +128,10 @@ export interface ParsedAssessments {
 /**
  * Lit la réponse du modèle. Rien n'est supposé fiable : JSON illisible, identifiant inconnu ou en
  * double, valeur hors bornes ou hors liste. Une offre sans évaluation valide reste sur les mots-clés.
+ * `sentTexts` : identifiant court → texte de l'annonce tel qu'envoyé, pour vérifier les citations.
  */
-export function parseAssessments(text: string, expectedIds: readonly string[], model: string): ParsedAssessments {
+export function parseAssessments(text: string, sentTexts: ReadonlyMap<string, string>, model: string): ParsedAssessments {
+  const expectedIds = [...sentTexts.keys()];
   const valid = new Map<string, AiAssessment>();
   const rejected: string[] = [];
 
@@ -118,7 +162,7 @@ export function parseAssessments(text: string, expectedIds: readonly string[], m
       rejected.push(`${id} : identifiant en double`);
       continue;
     }
-    const result = validateEntry(entry, model);
+    const result = validateEntry(entry, model, sentTexts.get(id) ?? '');
     if (typeof result === 'string') rejected.push(`${id} : ${result}`);
     else valid.set(id, result);
   }

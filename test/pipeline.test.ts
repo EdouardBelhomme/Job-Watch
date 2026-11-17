@@ -33,7 +33,7 @@ const job = (overrides: Partial<Job>): Job => ({
   ...overrides,
 });
 
-const stats = { collected: 0, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0 };
+const stats = { collected: 0, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 };
 
 test('empreinte : entreprise, intitulé et ville normalisés', () => {
   assert.equal(fingerprint(job({})), 'deploja|frontendutvecklare|stockholm');
@@ -168,7 +168,7 @@ test('mail : extrait coupé sur un mot, résumé de l’IA prioritaire', () => {
   assert.ok(cut.length <= 101 && cut.endsWith('…') && !cut.includes('  '));
   assert.equal(escapeHtml(`a<b>&"'`), 'a&lt;b&gt;&amp;&quot;&#39;');
 
-  const ai: AiAssessment = { model: 'gemini-test', pertinence: 8, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['TypeScript'], modeTravail: 'hybride', resume: 'Résumé en français. Junior accepté.' };
+  const ai: AiAssessment = { model: 'gemini-test', pertinence: 8, niveau: 'junior_accepte', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['TypeScript'], modeTravail: 'hybride', preuveNiveau: null, resume: 'Résumé en français. Junior accepté.' };
   const withSummary = { ...scoreJob(job({ description: 'TypeScript. Texte original.' })), ai };
   const report = { byModel: { 'gemini-test': 1 }, keywordOnly: 0, forbidden: 0, requests: 1, notes: [] };
   const html = renderMail({ date: new Date(), jobs: [withSummary], sources: [], stats, ai: report }).html;

@@ -25,6 +25,8 @@ export interface RunStats {
   excluded: number;
   ineligible: number;
   belowThreshold: number;
+  /** Offres notées par l'IA sous le seuil d'envoi : non envoyées, mais inscrites dans seen.json. */
+  aiDropped: number;
 }
 
 /** Lignes décrivant l'étage IA : modèle utilisé ou repli, puis les incidents. */
