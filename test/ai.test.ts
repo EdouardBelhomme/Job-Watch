@@ -60,8 +60,11 @@ function fakeClient(reply: (request: LlmRequest, call: number) => LlmResult) {
   return { client, requests };
 }
 
-const noWait = { sleep: async () => {}, now: () => 0 };
-const [PRIMARY, SECOND, GEMMA] = aiConfig.models.map((model) => model.id) as [string, string, string];
+const byId = (id: string) => aiConfig.models.find((model) => model.id === id)!;
+/** Chaîne à trois modèles pour les tests de comportement : la chaîne réelle est vérifiée à part. */
+const CHAIN3 = { ...aiConfig, models: ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemma-4-31b-it'].map(byId) };
+const noWait = { sleep: async () => {}, now: () => 0, config: CHAIN3 };
+const [PRIMARY, SECOND, GEMMA] = CHAIN3.models.map((model) => model.id) as [string, string, string];
 const busy: LlmResult = { ok: false, kind: 'retry', reason: 'HTTP 503 service_unavailable', retryAfterMs: 30_000 };
 const tooMany: LlmResult = { ok: false, kind: 'retry', reason: 'HTTP 429 rate_limit_exceeded', retryAfterMs: 30_000 };
 
@@ -89,8 +92,9 @@ test('IA, réponse valide : lots de 20 sur le modèle principal, la pertinence d
 
   const html = renderMail({ date: new Date(), jobs: [first, second], sources: [], stats: { collected: 23, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 }, ai: report }).html;
   assert.match(html, /Développe les interfaces web du produit en React\./);
-  assert.match(html, new RegExp(`IA 9/10 · mots-clés ${first.score} : TypeScript`));
-  assert.match(html, new RegExp(`IA 3/10 · mots-clés ${second.score}`));
+  assert.ok(html.includes(`Score de base : ${first.score} · Score IA : 9/10`));
+  assert.match(html, /Détail du score de base : TypeScript/);
+  assert.ok(html.includes(`Score de base : ${second.score} · Score IA : 3/10`));
   assert.ok(html.includes('>junior accepté</span>') && html.includes('>anglais suffisant</span>') && html.includes('>CDI</span>'));
   assert.match(html, new RegExp(`IA : ${PRIMARY.replaceAll('.', '\\.')} \\(23 offres\\) ; 2 requête\\(s\\)\\.`));
 });
@@ -139,7 +143,7 @@ test('IA, 429 ou 503 : le lot en cours descend la chaîne, le lot suivant retent
     if (request.model === SECOND) return idsIn(request).length === 20 ? answer(request) : busy;
     return answer(request);
   });
-  let result = await assessJobs(jobs, { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
+  let result = await assessJobs(jobs, { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0, config: CHAIN3 });
 
   assert.deepEqual(run.requests.map((r) => [r.model, idsIn(r).length]), [
     [PRIMARY, 20], [SECOND, 20], // lot 1
@@ -157,7 +161,7 @@ test('IA, 429 ou 503 : le lot en cours descend la chaîne, le lot suivant retent
   // Toute la chaîne en 429 : le dernier modèle attend, retente une fois, puis mots-clés. Aucun plantage.
   waits.length = 0;
   run = fakeClient(() => tooMany);
-  result = await assessJobs(jobs.slice(0, 3), { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
+  result = await assessJobs(jobs.slice(0, 3), { client: run.client, sleep: async (ms) => void waits.push(ms), now: () => 0, config: CHAIN3 });
   assert.deepEqual(run.requests.map((r) => r.model), [PRIMARY, SECOND, GEMMA, GEMMA]);
   assert.ok(waits.includes(30_000));
   assert.equal(result.assessments.size, 0);
@@ -172,7 +176,7 @@ test('IA, 429 ou 503 : le lot en cours descend la chaîne, le lot suivant retent
 test('IA, Gemma : lots de 3, début et fin des longues annonces, rythme sous 16 000 jetons par minute', async () => {
   const long = `DEBUT-ANNONCE ${'mellantext '.repeat(1500)}Krav: flytande svenska och 5 års erfarenhet. FIN-ANNONCE`;
   const jobs = Array.from({ length: 7 }, (_, i) => job(i + 1, { description: `TypeScript. ${long}` }));
-  const gemma = aiConfig.models[2]!;
+  const gemma = byId('gemma-4-31b-it');
   let clock = 0;
   const starts: number[] = [];
   const { client, requests } = fakeClient((request) => (starts.push(clock), (clock += 20_000), { ...answer(request), totalTokens: 8000 }));
@@ -185,8 +189,8 @@ test('IA, Gemma : lots de 3, début et fin des longues annonces, rythme sous 16 
   assert.ok(first.includes('DEBUT-ANNONCE') && first.includes('FIN-ANNONCE') && first.includes('flytande svenska'), 'début et fin gardés');
   assert.match(first, /\[… passage coupé …\]/);
   assert.ok(first.length < 3 * 6000 + 1500, `requête de ${first.length} caractères`);
-  // 8 000 jetons par requête : au plus 16 000 jetons sur toute minute glissante.
-  for (let i = 1; i < starts.length; i++) assert.ok(starts[i]! - starts[i - 1]! >= 30_000, `écart de ${starts[i]! - starts[i - 1]!} ms`);
+  // Deux lots complets (environ 7 300 jetons chacun) ne tiennent pas dans la même minute : le second attend.
+  assert.ok(starts[1]! - starts[0]! >= 60_000, `écart de ${starts[1]! - starts[0]!} ms`);
 
   const cut = truncateMiddle(`${'a '.repeat(5000)}fin`, 1000);
   assert.ok(cut.length <= 1000 && cut.startsWith('a a') && cut.endsWith('fin'));
@@ -194,8 +198,7 @@ test('IA, Gemma : lots de 3, début et fin des longues annonces, rythme sous 16 
 });
 
 test('IA, température et grille : température 0 envoyée, grille de notation dans le prompt', async () => {
-  assert.deepEqual(aiConfig.models.map((m) => [m.id, m.temperature]), [[PRIMARY, 0], [SECOND, 0], [GEMMA, 0]]);
-  assert.equal(SECOND, 'gemini-3.1-flash-lite');
+  assert.deepEqual(CHAIN3.models.map((m) => m.temperature), [0, 0, 0]);
 
   const sent: Array<Record<string, any>> = [];
   mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
@@ -204,7 +207,7 @@ test('IA, température et grille : température 0 envoyée, grille de notation d
   });
   const client = geminiClient('clé-de-test');
   const request = { system: 's', input: 'i', timeoutMs: 1000 };
-  assert.deepEqual(await client.generate({ ...request, model: PRIMARY, thinkingLevel: 'low', temperature: 0 }), { ok: true, text: '{"offres":[]}', totalTokens: 12 });
+  assert.deepEqual(await client.generate({ ...request, model: PRIMARY, thinkingLevel: 'low', temperature: 0 }), { ok: true, text: '{"offres":[]}', totalTokens: 12, inputTokens: null });
   await client.generate({ ...request, model: GEMMA, thinkingLevel: null, temperature: 0 });
   await client.generate({ ...request, model: 'autre', thinkingLevel: null, temperature: null });
   mock.restoreAll();
@@ -244,20 +247,20 @@ test('IA, étiquettes : les alertes des mots-clés restent affichées quand l’
 });
 
 test('IA : jamais plus de 30 requêtes par exécution, ni au-delà de la durée maximale', async () => {
-  const jobs = Array.from({ length: 200 }, (_, i) => job(i + 1));
-  const gemmaOnly = { ...aiConfig, models: [aiConfig.models[2]!] };
+  const jobs = Array.from({ length: 300 }, (_, i) => job(i + 1));
+  const gemmaOnly = { ...aiConfig, models: [byId(GEMMA)] };
   let run = fakeClient((request) => answer(request));
-  let result = await assessJobs(jobs, { client: run.client, config: gemmaOnly, ...noWait });
-  assert.equal(run.requests.length, 30);
-  assert.equal(result.assessments.size, 90);
-  assert.equal(result.report.keywordOnly, 110);
-  assert.match(result.report.notes.join('\n'), /budget de 30 requêtes atteint/);
+  let result = await assessJobs(jobs, { client: run.client, ...noWait, config: gemmaOnly });
+  assert.equal(run.requests.length, 40);
+  assert.equal(result.assessments.size, 120);
+  assert.equal(result.report.keywordOnly, 180);
+  assert.match(result.report.notes.join('\n'), /budget de 40 requêtes atteint/);
 
   let clock = 0;
-  run = fakeClient((request) => ((clock += 5 * 60_000), answer(request)));
+  run = fakeClient((request) => ((clock += 7 * 60_000), answer(request)));
   result = await assessJobs(jobs, { client: run.client, config: gemmaOnly, sleep: async () => {}, now: () => clock });
   assert.equal(run.requests.length, 2);
-  assert.match(result.report.notes.join('\n'), /durée maximale de 8 min atteinte/);
+  assert.match(result.report.notes.join('\n'), /durée maximale de 12 min atteinte/);
 });
 
 test('IA, clé absente : aucun appel, le mail part avec les mots-clés', async () => {
@@ -270,8 +273,9 @@ test('IA, clé absente : aucun appel, le mail part avec les mots-clés', async (
   const html = renderMail({ date: new Date(), jobs: kept, sources: [], stats: { collected: 2, duplicates: 0, alreadySent: 0, excluded: 0, ineligible: 0, belowThreshold: 0, aiDropped: 0 }, ai: report }).html;
   assert.match(html, /IA : repli sur les mots-clés \(2 offres\) ; 0 requête\(s\)\./);
   assert.match(html, /GEMINI_API_KEY absente/);
-  assert.match(html, /mots-clés \d+ : TypeScript/);
-  assert.doesNotMatch(html, /IA \d+\/10/);
+  assert.match(html, /Score de base : \d+ · Score IA : non noté/);
+  assert.match(html, /Détail du score de base : TypeScript/);
+  assert.doesNotMatch(html, /Score IA : \d+\/10/);
 });
 
 test('IA, offre llmAllowed=false : jamais dans une requête, même si le modèle renvoie une fiche pour elle', async () => {
@@ -348,7 +352,7 @@ test('IA, plafonds : note limitée à 4 si suédois requis, senior ou 3 ans d’
   const capped = apply({ pertinence: 9, langue: 'suedois_requis' });
   assert.equal(capped.block, 'limite');
   const html = renderMail({ date: new Date(), jobs: [capped, { ...capped, id: 'jobtech:2', block: 'aRegarder' }], sources: [], stats: STATS, ai: null }).html;
-  assert.equal(html.split('IA 4/10 (9 avant plafond : suédois requis) · mots-clés').length - 1, 2);
+  assert.equal(html.split('Score IA : 4/10 (9 avant plafond : suédois requis)').length - 1, 2);
 });
 
 test('IA, preuve du niveau : la citation doit figurer dans l’annonce envoyée, sinon le niveau repasse à « non précisé »', async () => {
@@ -397,7 +401,7 @@ test('IA, preuve du niveau : la citation doit figurer dans l’annonce envoyée,
 
   // Sur Gemma, la description est coupée au milieu : la même citation n'est plus dans le texte envoyé.
   run = fakeClient(reply);
-  ({ assessments } = await assessJobs([jobs[3]!], { client: run.client, config: { ...aiConfig, models: [aiConfig.models[2]!] }, ...noWait }));
+  ({ assessments } = await assessJobs([jobs[3]!], { client: run.client, ...noWait, config: { ...aiConfig, models: [byId(GEMMA)] } }));
   assert.ok(!run.requests[0]!.input.includes('Du är junior utvecklare'));
   assert.equal(assessments.get('jobtech:4')!.niveau, 'non_precise');
 
@@ -443,7 +447,7 @@ test('IA, coupe-circuit : un dernier modèle indisponible ne consomme pas tout l
     return busy;
   });
 
-  const { assessments, report } = await assessJobs(jobs, { client, sleep: async (ms) => void waits.push(ms), now: () => 0 });
+  const { assessments, report } = await assessJobs(jobs, { client, sleep: async (ms) => void waits.push(ms), now: () => 0, config: CHAIN3 });
 
   // Lot 1 : deux sous-lots Gemma refusés (deux essais chacun), puis Gemma est écarté. Lot 2 : le principal est retenté.
   assert.deepEqual(requests.map((r) => [r.model, idsIn(r).length]), [[PRIMARY, 20], [SECOND, 20], [GEMMA, 3], [GEMMA, 3], [GEMMA, 3], [GEMMA, 3], [PRIMARY, 20]]);
@@ -451,4 +455,149 @@ test('IA, coupe-circuit : un dernier modèle indisponible ne consomme pas tout l
   assert.equal(assessments.size, 20);
   assert.equal(report.keywordOnly, 20);
   assert.match(report.notes.join('\n'), /2 lots refusés d'affilée, modèle écarté/);
+});
+
+test('IA, chaîne réelle : du plus capable au plus disponible, sans température pour Gemini 3.6+ et Gemini 4', () => {
+  assert.deepEqual(aiConfig.models.map((m) => [m.id, m.temperature, m.thinkingLevel, m.batchSize]), [
+    ['gemini-4-hydrogen', null, 'low', 12],
+    ['gemini-3.8-flash', null, null, 20],
+    ['gemini-3-flash-preview', 0, 'low', 20],
+    ['gemini-3.5-flash-lite', 0, 'low', 20],
+    ['gemini-3.1-flash-lite', 0, 'low', 20],
+    ['gemma-4-31b-it', 0, null, 3],
+    ['gemma-4-26b-a4b-it', 0, null, 3],
+  ]);
+  // Les modèles à 20 requêtes par jour sont limités à 5 par minute.
+  assert.deepEqual(aiConfig.models.slice(0, 3).map((m) => m.requestsPerMinute), [5, 5, 5]);
+});
+
+test('IA : un modèle lent reçoit son propre délai, les autres le délai commun', async () => {
+  const config = { ...aiConfig, models: [byId('gemini-4-hydrogen'), byId('gemini-3.5-flash-lite')] };
+  const { client, requests } = fakeClient((request) => (request.model === 'gemini-4-hydrogen' ? busy : answer(request)));
+  await assessJobs([job(1)], { client, sleep: async () => {}, now: () => 0, config });
+  assert.deepEqual(requests.map((r) => [r.model, r.timeoutMs]), [['gemini-4-hydrogen', 200_000], ['gemini-3.5-flash-lite', 90_000]]);
+});
+
+test('IA, coupe-circuit par modèle : deux lots refusés d’affilée écartent n’importe quel modèle', async () => {
+  // Le principal est en 503 sur toute l'exécution : retenté au lot 2, puis écarté ; le second note tout.
+  const jobs = Array.from({ length: 60 }, (_, i) => job(i + 1));
+  const { client, requests } = fakeClient((request) => (request.model === PRIMARY ? busy : answer(request)));
+
+  const { assessments, report } = await assessJobs(jobs, { client, ...noWait });
+
+  assert.deepEqual(requests.map((r) => r.model), [PRIMARY, SECOND, PRIMARY, SECOND, SECOND]);
+  assert.equal(assessments.size, 60);
+  assert.match(report.notes.join('\n'), new RegExp(`${PRIMARY.replaceAll('.', '\\.')} : 2 lots refusés d'affilée, modèle écarté`));
+
+  // Un succès entre deux refus remet le compteur à zéro : le principal reste dans la course.
+  let call = 0;
+  const flaky = fakeClient((request) => (request.model === PRIMARY && ++call % 2 === 1 ? busy : answer(request)));
+  await assessJobs(jobs, { client: flaky.client, ...noWait });
+  assert.deepEqual(flaky.requests.map((r) => r.model), [PRIMARY, SECOND, PRIMARY, PRIMARY, SECOND]);
+});
+
+test('IA, modèle lent : plafond de requêtes par exécution et pas d’appel plus long que le temps restant', async () => {
+  // Cas réel du 17/11 : Hydrogen a consommé les 10 minutes d'un rattrapage, 189 offres sans note.
+  const hydrogen = byId('gemini-4-hydrogen');
+  assert.equal(hydrogen.maxRequestsPerRun, 2);
+  const config = { ...aiConfig, models: [hydrogen, byId('gemini-3.5-flash-lite')] };
+  const jobs = Array.from({ length: 60 }, (_, i) => job(i + 1));
+
+  let clock = 0;
+  let run = fakeClient((request) => ((clock += request.model === 'gemini-4-hydrogen' ? 120_000 : 20_000), answer(request)));
+  let result = await assessJobs(jobs, { client: run.client, sleep: async (ms) => void (clock += ms), now: () => clock, config });
+  assert.deepEqual(run.requests.map((r) => [r.model, idsIn(r).length]), [
+    ['gemini-4-hydrogen', 12], ['gemini-4-hydrogen', 12],
+    ['gemini-3.5-flash-lite', 12], ['gemini-3.5-flash-lite', 12], ['gemini-3.5-flash-lite', 12],
+  ]);
+  assert.equal(result.assessments.size, 60);
+  assert.match(result.report.notes.join('\n'), /plafond de 2 requêtes atteint/);
+
+  // Moins de 200 s avant la fin de l'étage : Hydrogen n'est plus appelé, le modèle rapide prend le relais.
+  run = fakeClient((request) => answer(request));
+  result = await assessJobs(jobs.slice(0, 5), { client: run.client, sleep: async () => {}, now: () => 0, config: { ...config, maxTotalMs: 150_000 } });
+  assert.deepEqual(run.requests.map((r) => r.model), ['gemini-3.5-flash-lite']);
+  assert.equal(result.assessments.size, 5);
+  assert.match(result.report.notes.join('\n'), /délai d’appel supérieur au temps restant/);
+});
+
+test('IA, rythme : jamais plus de 85 % des jetons par minute, même quand la taille des lots varie', async () => {
+  // Cas réel du 24/11 : Gemma 4 26B à 14,2 k / 16 k jetons par minute avec l'ancien calcul.
+  const gemma = byId('gemma-4-26b-a4b-it');
+  const sizes = [200, 6000, 6000, 300, 6000, 6000, 6000, 200, 6000];
+  const jobs = sizes.flatMap((n, i) => Array.from({ length: 3 }, (_, k) => job(i * 3 + k + 1, { description: `TypeScript. ${'x'.repeat(n)}` })));
+  let clock = 0;
+  const sent: Array<{ at: number; tokens: number }> = [];
+  const { client } = fakeClient((request) => {
+    sent.push({ at: clock, tokens: Math.ceil((request.system.length + request.input.length) / 3) });
+    clock += 5_000;
+    return answer(request);
+  });
+
+  const { assessments } = await assessJobs(jobs, { client, sleep: async (ms) => void (clock += ms), now: () => clock, config: { ...aiConfig, models: [gemma] } });
+
+  assert.equal(assessments.size, jobs.length);
+  for (const first of sent) {
+    const inWindow = sent.filter((r) => r.at >= first.at && r.at - first.at < 60_000);
+    const used = inWindow.reduce((sum, r) => sum + r.tokens, 0);
+    assert.ok(inWindow.length === 1 || used <= gemma.tokensPerMinute * aiConfig.rateLimitMargin, `${used} jetons sur une minute`);
+  }
+});
+
+test('IA, langue : intitulé et résumé en anglais pour Stockholm, français pour Bordeaux', async () => {
+  const stockholm = job(1, { title: 'Fullstack-utvecklare till Filed' });
+  const bordeaux = job(2, { area: 'bordeaux', location: 'Bordeaux', title: 'Développeur React (H/F)', description: 'TypeScript et React. Poste junior.' });
+  const { client, requests } = fakeClient((request) => ({
+    ok: true,
+    totalTokens: 100,
+    text: JSON.stringify({
+      offres: [
+        entry('o1', { intitule: 'Full-stack developer at Filed', resume: 'Builds tax workflows in TypeScript and React. Open to junior developers, English is enough, permanent role.' }),
+        entry('o2', { intitule: 'React Developer', resume: 'Développe des interfaces React. Poste en CDI à Bordeaux.' }),
+      ],
+    }),
+  }));
+
+  const { assessments } = await assessJobs([stockholm, bordeaux], { client, ...noWait });
+
+  // La langue de chaque fiche est fixée par nous, hors des balises d'offre.
+  assert.match(requests[0]!.input, /Langue de la fiche : o1 anglais, o2 français\./);
+  assert.match(requests[0]!.system, /Fiche en anglais : traduis l'intitulé en anglais/);
+  const sv = assessments.get('jobtech:1')!;
+  const fr = assessments.get('jobtech:2')!;
+  assert.equal(sv.intitule, 'Full-stack developer at Filed');
+  assert.equal(fr.intitule, undefined, 'à Bordeaux, l’intitulé d’origine est gardé');
+
+  const html = renderMail({ date: new Date(), jobs: [applyAssessment(stockholm, sv), applyAssessment(bordeaux, fr)].map((j) => ({ ...j, block: 'aRegarder' as const })), sources: [], stats: STATS, ai: null }).html;
+  assert.match(html, />Full-stack developer at Filed<\/a>/);
+  assert.match(html, /intitulé d'origine : Fullstack-utvecklare till Filed/);
+  assert.match(html, /Builds tax workflows in TypeScript and React\./);
+  assert.match(html, />Développeur React \(H\/F\)<\/a>/);
+  assert.doesNotMatch(html, />React Developer</);
+
+  // Sans preuve du niveau, une affirmation « junior » en anglais est aussi retirée du résumé.
+  const unproven = parseAssessments(
+    JSON.stringify({ offres: [entry('o1', { preuve_niveau: 'Inventée', resume: 'Builds the checkout in React. Great entry-level role for graduates.' })] }),
+    new Map([['o1', { text: 'Utvecklare\nReact', title: 'Utvecklare', translateTitle: true }]]),
+    'm',
+  ).valid.get('o1')!;
+  assert.equal(unproven.resume, 'Builds the checkout in React.');
+});
+
+test('mail : score de base et score IA toujours affichés, dans chaque bloc', () => {
+  const ai: AiAssessment = { model: SECOND, pertinence: 6, niveau: 'non_precise', anneesExperience: null, langue: 'anglais_suffisant', employeur: 'entreprise_finale', stack: ['React'], modeTravail: 'hybride', preuveNiveau: null, resume: 'Builds web interfaces in React. English is enough.' };
+  const noted = applyAssessment(job(1), ai);
+  const notNoted = job(2);
+  const jobs = [
+    { ...noted, block: 'aRegarder' as const },
+    { ...notNoted, block: 'aRegarder' as const },
+    { ...noted, id: 'jobtech:3', block: 'limite' as const },
+    { ...notNoted, id: 'jobtech:4', block: 'limite' as const },
+  ];
+  const html = renderMail({ date: new Date(), jobs, sources: [], stats: STATS, ai: null }).html;
+  assert.equal(html.split(`Score de base : ${noted.score} · Score IA : 6/10`).length - 1, 2);
+  assert.equal(html.split(`Score de base : ${notNoted.score} · Score IA : non noté`).length - 1, 2);
+  // Dans le bloc détaillé, la ligne des scores est juste sous l'entreprise, avant les étiquettes et le résumé.
+  const detailed = html.slice(html.indexOf(`Score de base : ${noted.score} · Score IA : 6/10`));
+  assert.ok(detailed.indexOf('Builds web interfaces') > 0 && detailed.indexOf('Builds web interfaces') < detailed.indexOf('Détail du score de base'));
 });

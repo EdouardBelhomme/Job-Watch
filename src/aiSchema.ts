@@ -24,9 +24,10 @@ export const responseSchema = {
           employeur: { type: 'string', enum: EMPLOYEURS },
           stack: { type: 'array', items: { type: 'string' }, description: 'Technologies centrales du poste, 6 au plus.' },
           mode_travail: { type: 'string', enum: MODES_TRAVAIL },
-          resume: { type: 'string', description: 'Deux phrases en français.' },
+          intitule: { type: 'string', description: "Intitulé dans la langue de la fiche (traduit en anglais pour une fiche en anglais)." },
+          resume: { type: 'string', description: 'Deux phrases dans la langue de la fiche.' },
         },
-        required: ['id', 'pertinence', 'niveau', 'preuve_niveau', 'annees_experience', 'langue', 'employeur', 'stack', 'mode_travail', 'resume'],
+        required: ['id', 'pertinence', 'niveau', 'preuve_niveau', 'annees_experience', 'langue', 'employeur', 'stack', 'mode_travail', 'intitule', 'resume'],
       },
     },
   },
@@ -63,7 +64,7 @@ export function verifyEvidence(quote: unknown, sentText: string): string | null 
 }
 
 /** Phrases du résumé qui affirment que le poste est junior : à retirer quand ce niveau n'est pas prouvé. */
-const JUNIOR_CLAIM = /\b(juniors?|d[ée]butants?|d[ée]butantes?|jeunes? dipl[ôo]m[ée]e?s?|sans exp[ée]rience|premier emploi|premi[èe]re exp[ée]rience)\b/i;
+const JUNIOR_CLAIM = /\b(juniors?|d[ée]butants?|d[ée]butantes?|jeunes? dipl[ôo]m[ée]e?s?|sans exp[ée]rience|premier emploi|premi[èe]re exp[ée]rience|entry[\s-]level|graduates?|new grads?|beginners?|no (prior )?experience|first job|early[\s-]career)\b/i;
 
 function withoutJuniorClaim(resume: string): string | null {
   const sentences = resume.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [resume];
@@ -72,7 +73,7 @@ function withoutJuniorClaim(resume: string): string | null {
 }
 
 /** Contrôle d'une entrée. Renvoie la raison du rejet, ou l'évaluation validée. `sentText` : l'annonce telle qu'envoyée au modèle. */
-function validateEntry(entry: unknown, model: string, sentText: string): AiAssessment | string {
+function validateEntry(entry: unknown, model: string, sentText: string, originalTitle: string, translateTitle: boolean): AiAssessment | string {
   if (typeof entry !== 'object' || entry === null) return "entrée qui n'est pas un objet";
   const e = entry as Record<string, unknown>;
 
@@ -98,6 +99,11 @@ function validateEntry(entry: unknown, model: string, sentText: string): AiAsses
   if (resume.length < 20 || resume.length > 700) return 'résumé de longueur anormale';
   if (SUSPICIOUS.test(resume)) return 'résumé contenant un lien, une adresse ou du balisage';
 
+  // Intitulé traduit : gardé seulement pour une fiche en anglais, s'il est plausible et différent.
+  // Sinon l'intitulé d'origine reste affiché ; ce champ ne fait jamais rejeter la fiche.
+  const intitule = typeof e.intitule === 'string' ? e.intitule.replace(/\s+/g, ' ').trim() : '';
+  const keepTitle = translateTitle && intitule.length >= 2 && intitule.length <= 160 && !SUSPICIOUS.test(intitule) && intitule.toLowerCase() !== originalTitle.trim().toLowerCase();
+
   // Le niveau n'est retenu que s'il s'appuie sur une citation retrouvée dans l'annonce.
   const preuveNiveau = e.niveau === 'non_precise' ? null : verifyEvidence(e.preuve_niveau, sentText);
   const unproven = e.niveau !== 'non_precise' && preuveNiveau === null;
@@ -115,6 +121,7 @@ function validateEntry(entry: unknown, model: string, sentText: string): AiAsses
     modeTravail: e.mode_travail,
     // Sans preuve du niveau, le résumé ne doit pas affirmer que le poste est junior.
     resume: unproven ? withoutJuniorClaim(resume) : resume,
+    ...(keepTitle ? { intitule } : {}),
   };
 }
 
@@ -130,7 +137,16 @@ export interface ParsedAssessments {
  * double, valeur hors bornes ou hors liste. Une offre sans évaluation valide reste sur les mots-clés.
  * `sentTexts` : identifiant court → texte de l'annonce tel qu'envoyé, pour vérifier les citations.
  */
-export function parseAssessments(text: string, sentTexts: ReadonlyMap<string, string>, model: string): ParsedAssessments {
+/** Ce qu'il faut savoir de chaque offre envoyée pour contrôler sa fiche. */
+export interface SentOffer {
+  /** Intitulé et description tels qu'envoyés, pour vérifier les citations. */
+  text: string;
+  title: string;
+  /** Fiche en anglais : l'intitulé traduit est attendu. */
+  translateTitle: boolean;
+}
+
+export function parseAssessments(text: string, sentTexts: ReadonlyMap<string, string | SentOffer>, model: string): ParsedAssessments {
   const expectedIds = [...sentTexts.keys()];
   const valid = new Map<string, AiAssessment>();
   const rejected: string[] = [];
@@ -162,7 +178,9 @@ export function parseAssessments(text: string, sentTexts: ReadonlyMap<string, st
       rejected.push(`${id} : identifiant en double`);
       continue;
     }
-    const result = validateEntry(entry, model, sentTexts.get(id) ?? '');
+    const sent = sentTexts.get(id) ?? '';
+    const offer: SentOffer = typeof sent === 'string' ? { text: sent, title: sent.split('\n')[0] ?? '', translateTitle: false } : sent;
+    const result = validateEntry(entry, model, offer.text, offer.title, offer.translateTitle);
     if (typeof result === 'string') rejected.push(`${id} : ${result}`);
     else valid.set(id, result);
   }

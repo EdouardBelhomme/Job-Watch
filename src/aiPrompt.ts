@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { SentOffer } from './aiSchema.js';
 import type { LlmSafeJob } from './llm.js';
 import type { Job } from './types.js';
 
@@ -6,7 +7,7 @@ import type { Job } from './types.js';
  * Prompt système. `TAG` est remplacé par une balise propre à chaque requête (offre-xxxxxxxx) :
  * une annonce ne peut pas deviner la balise fermante pour sortir de sa zone.
  */
-const SYSTEM_PROMPT = `Tu aides un développeur junior à trier des offres d'emploi. Pour chaque offre fournie, tu remplis une fiche d'évaluation au format JSON imposé.
+const SYSTEM_PROMPT = `Tu aides un développeur junior à trier des offres d'emploi. Pour chaque offre fournie, tu remplis une fiche d'évaluation au format JSON imposé. Les consignes sont en français, mais l'intitulé et le résumé s'écrivent dans la langue de la fiche demandée pour chaque offre.
 
 # Le candidat
 - Il cherche son premier CDI comme développeur full-stack, front-end ou back-end. Niveau junior : sortie d'études, moins de 2 ans d'expérience.
@@ -36,15 +37,16 @@ Un objet JSON avec une liste "offres" contenant exactement une entrée par offre
 - employeur : "entreprise_finale" (recrute pour ses propres équipes), "esn" (société de conseil qui place chez des clients), "cabinet_placement" (cabinet de recrutement ou d'intérim qui recrute pour un tiers) ou "non_precise".
 - stack : les technologies réellement centrales du poste, 6 au plus, en noms courts (« TypeScript », « React », « Java »). Pas la liste de tous les mots-clés de l'annonce.
 - mode_travail : "sur_site", "hybride", "teletravail_complet" ou "non_precise".
-- resume : deux phrases en français, 60 mots au plus. Première phrase : ce que fait concrètement la personne recrutée. Deuxième phrase : ce qui compte pour le candidat (niveau demandé, langue exigée, type de contrat). Sans formule d'accroche ni jugement de valeur. N'écris pas que le poste est ouvert aux juniors ou aux débutants si tu n'as pas de citation qui le prouve.`;
+- intitule : l'intitulé du poste dans la langue de la fiche. Fiche en anglais : traduis l'intitulé en anglais (garde tels quels les noms d'entreprise, de produit et de technologie) ; s'il est déjà en anglais, recopie-le. Fiche en français : recopie l'intitulé d'origine sans le modifier.
+- resume : deux phrases dans la langue de la fiche (anglais ou français, indiquée pour chaque offre au début du message), 60 mots au plus. Première phrase : ce que fait concrètement la personne recrutée. Deuxième phrase : ce qui compte pour le candidat (niveau demandé, langue exigée, type de contrat). Sans formule d'accroche ni jugement de valeur. N'écris pas que le poste est ouvert aux juniors ou aux débutants si tu n'as pas de citation qui le prouve.`;
 
 export interface BatchPrompt {
   system: string;
   input: string;
   /** Identifiant court envoyé au modèle (o1, o2…) → identifiant réel de l'offre. */
   ids: Map<string, string>;
-  /** Identifiant court → intitulé et description tels qu'envoyés, pour vérifier les citations. */
-  sentTexts: Map<string, string>;
+  /** Identifiant court → offre telle qu'envoyée, pour vérifier les citations et l'intitulé traduit. */
+  sentTexts: Map<string, SentOffer>;
 }
 
 /**
@@ -70,16 +72,19 @@ const field = (label: string, value: string | null) => (value?.trim() ? `${label
  * Construit la requête d'un lot. N'accepte que des `LlmSafeJob` : une offre France Travail
  * ne peut pas arriver ici (voir src/llm.ts).
  */
+/** Langue de la fiche : anglais pour Stockholm, français pour Bordeaux. */
+export const ficheLanguage = (job: Pick<Job, 'area'>): 'en' | 'fr' => (job.area === 'stockholm' ? 'en' : 'fr');
+
 export function buildBatchPrompt<T extends Job>(jobs: readonly LlmSafeJob<T>[], maxDescriptionChars: number | null, nonce = randomBytes(4).toString('hex')): BatchPrompt {
   const tag = `offre-${nonce}`;
   const ids = new Map<string, string>();
-  const sentTexts = new Map<string, string>();
+  const sentTexts = new Map<string, SentOffer>();
   const blocks = jobs.map((job, i) => {
     const shortId = `o${i + 1}`;
     ids.set(shortId, job.id);
     const full = stripTags(job.description).trim();
     const description = maxDescriptionChars ? truncateMiddle(full, maxDescriptionChars) : full;
-    sentTexts.set(shortId, `${stripTags(job.title)}\n${description}`);
+    sentTexts.set(shortId, { text: `${stripTags(job.title)}\n${description}`, title: job.title, translateTitle: ficheLanguage(job) === 'en' });
     return (
       `<${tag} id="${shortId}">\n` +
       field('Intitulé', job.title) +
@@ -92,7 +97,11 @@ export function buildBatchPrompt<T extends Job>(jobs: readonly LlmSafeJob<T>[], 
   });
   return {
     system: SYSTEM_PROMPT.replaceAll('TAG', tag),
-    input: `Voici ${jobs.length} offre(s) à évaluer.\n\n${blocks.join('\n\n')}`,
+    input:
+      `Voici ${jobs.length} offre(s) à évaluer.\n` +
+      // Langue fixée par nous, hors des balises : le texte d'une annonce ne peut pas la changer.
+      `Langue de la fiche : ${jobs.map((job, i) => `o${i + 1} ${ficheLanguage(job) === 'en' ? 'anglais' : 'français'}`).join(', ')}.\n\n` +
+      blocks.join('\n\n'),
     ids,
     sentTexts,
   };

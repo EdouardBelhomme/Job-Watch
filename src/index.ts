@@ -23,13 +23,21 @@ const sources: JobSource[] = [jobtech, jobtechLinks, ats, franceTravail];
 const DRY_RUN = process.argv.includes('--dry-run');
 const DRY_RUN_FILE = 'out/mail.html';
 const DRY_RUN_DATA_FILE = 'out/offres.json';
-/** `--ignore-seen` (avec `--dry-run` seulement) : traite toutes les offres comme nouvelles, pour calibrer le score et l'IA. */
+/** `--ignore-seen` : traite toutes les offres comme nouvelles, même celles déjà envoyées (calibrage avec `--dry-run`, ou renvoi volontaire). */
 const IGNORE_SEEN = process.argv.includes('--ignore-seen');
+/** `--lookback-days=N` : remonte N jours au lieu de `searchConfig.lookbackDays` (365 au plus : les sources ne renvoient que les annonces encore ouvertes ; France Travail garde son propre plafond de 31 jours). */
+function lookbackDays(): number {
+  const arg = process.argv.find((a) => a.startsWith('--lookback-days='));
+  if (!arg) return searchConfig.lookbackDays;
+  const days = Number(arg.split('=')[1]);
+  if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error('--lookback-days doit être un entier de 1 à 365');
+  return days;
+}
 /** `--send-test` : le mail du jour est envoyé pour contrôler son rendu, seen.json n'est pas modifié. */
 const SEND_TEST = process.argv.includes('--send-test');
 
 async function collect(): Promise<{ jobs: Job[]; reports: SourceReport[] }> {
-  const ctx = { lookbackDays: searchConfig.lookbackDays };
+  const ctx = { lookbackDays: lookbackDays() };
 
   // Une source désactivée ou non configurée n'est pas appelée du tout.
   const skips = sources.map((source) => source.skip?.() ?? null);
@@ -74,15 +82,15 @@ function printJobs(kept: ScoredJob[]) {
 
 async function main() {
   if (DRY_RUN && SEND_TEST) throw new Error('--dry-run et --send-test ne se combinent pas');
-  // Hors mode d'essai, ignorer seen.json renverrait toutes les offres déjà envoyées.
-  if (IGNORE_SEEN && !DRY_RUN) throw new Error('--ignore-seen ne fonctionne qu’avec --dry-run');
 
   const { jobs: collected, reports } = await collect();
 
   // Le score vient avant le dédoublonnage : à lien identique, on garde l'offre la mieux notée.
   const { jobs: unique, duplicates } = dedupe(collected.map(scoreJob), (job) => job.score);
-  const seen = IGNORE_SEEN ? {} : await loadSeen();
-  const scored = unique.filter((job) => !isSeen(seen, job));
+  // L'historique réel est toujours rechargé : avec --ignore-seen, les offres déjà envoyées sont renvoyées,
+  // mais seen.json garde ses entrées et reçoit les nouvelles.
+  const seen = await loadSeen();
+  const scored = IGNORE_SEEN ? unique : unique.filter((job) => !isSeen(seen, job));
   // Retenues par les mots-clés : ce sont elles, et elles seules, qui sont soumises à l'IA.
   const eligible = scored.filter((job) => job.block !== null);
   const excluded = scored.filter((job) => job.excluded).length;

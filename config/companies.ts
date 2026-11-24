@@ -32,6 +32,10 @@ export const companies: Company[] = [
   { name: 'Pennylane', ats: 'ashby', site: 'pennylane', areas: ['bordeaux'] },
   { name: 'Alan', ats: 'ashby', site: 'alan', areas: ['bordeaux'] },
   { name: 'Pigment', ats: 'lever', site: 'pigment', areas: ['bordeaux', 'stockholm'] },
+  // Ajoutés le 24/11/2026 : seuls employeurs trouvés avec des offres à Bordeaux parmi ~100 testés.
+  { name: 'Back Market', ats: 'ashby', site: 'backmarket', areas: ['bordeaux'] },
+  { name: 'Talan', ats: 'smartrecruiters', site: 'talan', areas: ['bordeaux'] },
+  { name: 'Zenika', ats: 'teamtailor', site: 'jobs.zenika.com', areas: ['bordeaux'] },
 
   // --- Stockholm et alentours ---
   { name: 'Spotify', ats: 'lever', site: 'spotify', areas: ['stockholm'] },
@@ -50,4 +54,7 @@ export const companies: Company[] = [
   { name: 'Avanza', ats: 'teamtailor', site: 'career.avanza.se', areas: ['stockholm'] },
   { name: 'Hemnet', ats: 'teamtailor', site: 'career.hemnet.se', areas: ['stockholm'] },
   { name: 'Teamtailor', ats: 'teamtailor', site: 'career.teamtailor.com', areas: ['stockholm'] },
+  // Validé le 17/11/2026 (8 offres). Domaine propre : les liens sont ceux que JobTech reçoit,
+  // donc le dédoublonnage par lien garde la version ATS, à description complète.
+  { name: 'Keystone Education Group', ats: 'teamtailor', site: 'careers.keg.com', areas: ['stockholm'] },
 ];

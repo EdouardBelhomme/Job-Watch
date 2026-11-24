@@ -120,16 +120,20 @@ function tagsOf(job: ScoredJob): string {
   return tags.join('');
 }
 
-/** Note de l'IA et score par mots-clés côte à côte, pour comparer les deux. */
-function scoresOf(job: ScoredJob): string {
-  if (!job.ai) return `mots-clés ${job.score}`;
+/** Score de base (mots-clés) et score de l'IA, toujours affichés ensemble pour comparer. */
+export function scoreLine(job: ScoredJob): string {
+  const base = `Score de base : ${job.score}`;
+  if (!job.ai) return `${base} · Score IA : non noté`;
   const note = job.aiNote ?? job.ai.pertinence;
   const details = [
     job.aiCapReason ? `${job.ai.pertinence} avant plafond : ${job.aiCapReason}` : null,
     job.aiTopExclusion ? `hors premier bloc : ${job.aiTopExclusion}` : null,
   ].filter(Boolean);
-  return `IA ${note}/10${details.length ? ` (${details.join(' ; ')})` : ''} · mots-clés ${job.score}`;
+  return `${base} · Score IA : ${note}/10${details.length ? ` (${details.join(' ; ')})` : ''}`;
 }
+
+/** Intitulé affiché : traduit en anglais pour Stockholm quand l'IA l'a fourni, sinon celui de l'annonce. */
+export const displayTitle = (job: ScoredJob) => (job.area === 'stockholm' && job.ai?.intitule ? job.ai.intitule : job.title);
 
 /** Ordre dans un bloc : les offres notées par l'IA d'abord, par pertinence, puis par score de mots-clés. */
 const byRelevance = (a: ScoredJob, b: ScoredJob) => (b.aiNote ?? -1) - (a.aiNote ?? -1) || b.score - a.score;
@@ -138,12 +142,20 @@ const byRelevance = (a: ScoredJob, b: ScoredJob) => (b.aiNote ?? -1) - (a.aiNote
 function titleHtml(job: ScoredJob, size: number): string {
   const style = `font-size:${size}px;font-weight:600`;
   return /^https?:\/\//i.test(job.url)
-    ? `<a href="${escapeHtml(job.url)}" style="color:#1d4ed8;text-decoration:none;${style}">${escapeHtml(job.title)}</a>`
-    : `<span style="${style}">${escapeHtml(job.title)}</span>`;
+    ? `<a href="${escapeHtml(job.url)}" style="color:#1d4ed8;text-decoration:none;${style}">${escapeHtml(displayTitle(job))}</a>`
+    : `<span style="${style}">${escapeHtml(displayTitle(job))}</span>`;
 }
 
-/** Mention discrète quand la même annonce existe sous d'autres intitulés. */
-const otherTitlesOf = (job: ScoredJob) => (job.otherTitles?.length ? `aussi publiée sous : ${escapeHtml(job.otherTitles.join(' ; '))}` : '');
+/** Mentions discrètes : intitulé d'origine quand il a été traduit, autres intitulés de la même annonce. */
+const otherTitlesOf = (job: ScoredJob) =>
+  [
+    displayTitle(job) !== job.title ? `intitulé d'origine : ${escapeHtml(job.title)}` : null,
+    job.otherTitles?.length ? `aussi publiée sous : ${escapeHtml(job.otherTitles.join(' ; '))}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+const SCORE_STYLE = 'color:#111827;font-size:13px;font-weight:600';
 
 const placeOf = (job: ScoredJob) => `${escapeHtml(job.company ?? 'Entreprise non précisée')} · ${escapeHtml(truncateWords(job.location, 60))}`;
 
@@ -151,7 +163,7 @@ const placeOf = (job: ScoredJob) => `${escapeHtml(job.company ?? 'Entreprise non
 function compactJobHtml(job: ScoredJob): string {
   const others = otherTitlesOf(job);
   return `<tr><td style="padding:6px 0;border-bottom:1px solid #f3f4f6;font-size:14px;line-height:1.4">
-${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="color:#6b7280;font-size:12px;white-space:nowrap">· ${escapeHtml(scoresOf(job))}</span>${others ? ` <span style="color:#9ca3af;font-size:12px">· ${others}</span>` : ''}
+${titleHtml(job, 14)} <span style="color:#374151">— ${placeOf(job)}</span> <span style="${SCORE_STYLE};white-space:nowrap">· ${escapeHtml(scoreLine(job))}</span>${others ? ` <span style="color:#9ca3af;font-size:12px">· ${others}</span>` : ''}
 </td></tr>`;
 }
 
@@ -172,9 +184,10 @@ function jobHtml(job: ScoredJob): string {
 ${title}
 ${others ? `<div style="margin-top:1px;color:#9ca3af;font-size:12px">${others}</div>` : ''}
 <div style="margin-top:2px;color:#374151;font-size:14px">${placeOf(job)}</div>
+<div style="margin-top:4px;${SCORE_STYLE}">${escapeHtml(scoreLine(job))}</div>
 ${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}
 ${summary}
-<div style="margin-top:6px;color:#6b7280;font-size:12px">${escapeHtml(scoresOf(job))} : ${escapeHtml(job.reasons.join(', '))} · via ${escapeHtml(job.source)}${job.ai ? ` · ${escapeHtml(job.ai.model)}` : ''}</div>
+<div style="margin-top:6px;color:#6b7280;font-size:12px">Détail du score de base : ${escapeHtml(job.reasons.join(', ') || 'aucune règle')} · via ${escapeHtml(job.source)}${job.ai ? ` · ${escapeHtml(job.ai.model)}` : ''}</div>
 </td></tr>`;
 }
 
@@ -230,7 +243,7 @@ function textOf(input: MailInput, subject: string): string {
     lines.push(`== ${title} (${inBlock.length}) ==`);
     for (const { area, title: areaTitle } of AREAS) {
       for (const job of inBlock.filter((j) => j.area === area)) {
-        lines.push(`[${areaTitle}] ${job.title} — ${job.company ?? '?'} (${job.location}) · ${scoresOf(job)}`, `  ${job.url}`);
+        lines.push(`[${areaTitle}] ${displayTitle(job)} — ${job.company ?? '?'} (${job.location}) · ${scoreLine(job)}`, `  ${job.url}`);
       }
     }
     lines.push('');

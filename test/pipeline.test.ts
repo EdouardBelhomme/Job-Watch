@@ -151,7 +151,8 @@ test('mail : trois blocs, Bordeaux avant Stockholm, pied technique, contenu éch
   assert.match(mail.html, /Frontend &lt;script&gt;/);
   assert.doesNotMatch(mail.html, /href="javascript:/);
   for (const tag of ['TypeScript', 'CDI', '45 000 kr', 'hybride', 'suédois requis']) assert.ok(mail.html.includes(`>${tag}</span>`), tag);
-  assert.match(mail.html, /mots-clés \d+ : TypeScript \(\+4\)/);
+  assert.match(mail.html, /Détail du score de base : TypeScript \(\+4\)/);
+  assert.match(mail.html, /Score de base : \d+ · Score IA : non noté/);
   assert.match(mail.html, /jobtech : 205 offres/);
   assert.match(mail.html, /Knowit \(teamtailor\) : HTTP 503/);
   assert.match(mail.html, /jobtech-links : EN ERREUR — HTTP 500/);
@@ -311,12 +312,13 @@ test('mail : le bloc « Limite » tient en une ligne par offre, les autres blocs
 
   assert.match(detailedPart, /Texte détaillé/);
   assert.ok(detailedPart.includes('>CDI</span>') && detailedPart.includes('>Temps plein</span>'));
-  assert.match(detailedPart, /mots-clés 15 : TypeScript/);
+  assert.match(detailedPart, /Score de base : 15 · Score IA : non noté/);
+  assert.match(detailedPart, /Détail du score de base : TypeScript/);
 
   const row = limitPart.slice(limitPart.indexOf('Systemutvecklare Sparx') - 200, limitPart.indexOf('Détails techniques'));
   assert.match(row, /<a href="https:\/\/arbetsformedlingen\.se\/platsbanken\/annonser\/jobtech-21"[^>]*>Systemutvecklare Sparx<\/a>/);
   assert.match(row, /Soros Consulting AB · Solna/);
-  assert.match(row, /mots-clés 3/);
+  assert.match(row, /Score de base : 3 · Score IA : non noté/);
   assert.doesNotMatch(row, /Texte du bloc limite|CDI|hybride|Développeur \(\+2\)/);
   assert.equal(row.split('<tr>').length - 1, 1, 'une seule ligne de tableau');
 });

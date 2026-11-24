@@ -17,7 +17,7 @@ export interface LlmRequest {
 }
 
 export type LlmResult =
-  | { ok: true; text: string; totalTokens: number | null }
+  | { ok: true; text: string; totalTokens: number | null; inputTokens?: number | null }
   | {
       ok: false;
       /** 'retry' : surcharge ou limite par minute, passagère. 'model' : ce modèle est inutilisable pour toute l'exécution. 'batch' : seule cette réponse est inutilisable. */
@@ -33,7 +33,7 @@ export interface LlmClient {
 
 interface InteractionResponse {
   status?: string;
-  usage?: { total_tokens?: number };
+  usage?: { total_tokens?: number; total_input_tokens?: number };
   steps?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
   error?: { code?: string; message?: string };
 }
@@ -93,7 +93,7 @@ export function geminiClient(apiKey: string): LlmClient {
       if (data.status !== 'completed' || !text.trim()) {
         return { ok: false, kind: 'batch', reason: `réponse inexploitable (statut ${data.status ?? 'inconnu'})`, retryAfterMs: null };
       }
-      return { ok: true, text, totalTokens: data.usage?.total_tokens ?? null };
+      return { ok: true, text, totalTokens: data.usage?.total_tokens ?? null, inputTokens: data.usage?.total_input_tokens ?? null };
     },
   };
 }

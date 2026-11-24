@@ -85,8 +85,13 @@ export interface AiAssessment {
   employeur: 'entreprise_finale' | 'esn' | 'cabinet_placement' | 'non_precise';
   stack: string[];
   modeTravail: 'sur_site' | 'hybride' | 'teletravail_complet' | 'non_precise';
-  /** Deux phrases en français. Null si, une fois retirée une affirmation de niveau non prouvée, il ne reste rien. */
+  /**
+   * Deux phrases, en anglais pour Stockholm, en français pour Bordeaux. Null si, une fois retirée
+   * une affirmation de niveau non prouvée, il ne reste rien.
+   */
   resume: string | null;
+  /** Intitulé traduit en anglais (offres de Stockholm seulement), s'il diffère de l'original. */
+  intitule?: string;
 }
 
 /** Bilan de l'étage IA pour une exécution : résumé en console et pied du mail. */

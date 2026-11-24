@@ -57,11 +57,34 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
 
   /** Modèles inutilisables pour toute l'exécution (quota du jour épuisé, clé refusée, requête rejetée). */
   const disabled = new Set<string>();
-  /** Prochain instant où chaque modèle peut être appelé sans dépasser ses limites par minute. */
-  const nextAllowedAt = new Map<string, number>();
+  /** Requêtes émises dans la dernière minute, par modèle : instant d'envoi et jetons d'entrée. */
+  const recent = new Map<string, Array<{ at: number; tokens: number }>>();
+
+  /**
+   * Attend que la prochaine requête tienne dans les limites par minute du modèle, marge comprise :
+   * nombre de requêtes et jetons d'entrée sur les 60 dernières secondes, en comptant la requête
+   * à envoyer elle-même (son estimation, pas la taille de la précédente).
+   */
+  async function waitForRateLimit(model: AiModelConfig, tokens: number): Promise<void> {
+    const maxRequests = Math.max(1, Math.floor(model.requestsPerMinute * config.rateLimitMargin));
+    const maxTokens = model.tokensPerMinute * config.rateLimitMargin;
+    for (;;) {
+      const window = (recent.get(model.id) ?? []).filter((entry) => now() - entry.at < 60_000);
+      recent.set(model.id, window);
+      const used = window.reduce((sum, entry) => sum + entry.tokens, 0);
+      // Une requête plus grosse que la limite à elle seule part quand la minute est vide.
+      if (window.length === 0 || (window.length < maxRequests && used + tokens <= maxTokens)) return;
+      const before = now();
+      await sleep(Math.max(1, window[0]!.at + 60_000 - before));
+      // Horloge figée (tests sans gestion du temps) : attendre ne changerait rien.
+      if (now() === before) return;
+    }
+  }
   let stopped = false;
-  /** Lots refusés d'affilée par le dernier modèle de la chaîne. */
-  let lastModelFailedBatches = 0;
+  /** Requêtes émises, par modèle. */
+  const requestsByModel = new Map<string, number>();
+  /** Lots refusés d'affilée, par modèle. */
+  const failedBatches = new Map<string, number>();
 
   await assessWith(0, eligible);
   return finish();
@@ -92,29 +115,39 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
         stopped = true;
         return false;
       }
-      // Respect des limites par minute du niveau gratuit (requêtes et jetons).
-      const allowedAt = nextAllowedAt.get(model.id) ?? 0;
-      if (now() < allowedAt) await sleep(allowedAt - now());
-
+      // Modèle lent ou limité : on ne l'essaie pas s'il a atteint son plafond de requêtes ou si son
+      // délai d'appel dépasse le temps restant ; les lots passent aux modèles suivants.
+      const timeoutMs = model.timeoutMs ?? config.requestTimeoutMs;
+      const capped = model.maxRequestsPerRun !== undefined && (requestsByModel.get(model.id) ?? 0) >= model.maxRequestsPerRun;
+      const tooSlow = !isLast && deadline - now() < timeoutMs;
+      if (capped || tooSlow) {
+        disabled.add(model.id);
+        report.notes.push(`${model.id} : ${capped ? `plafond de ${model.maxRequestsPerRun} requêtes atteint` : 'délai d’appel supérieur au temps restant'}, modèle écarté pour la suite`);
+        return false;
+      }
       // Second verrou, au plus près de l'envoi.
       assertLlmAllowed(batch);
       const prompt = buildBatchPrompt(batch, model.maxDescriptionChars);
-      // Estimation à 3 caractères par jeton, remplacée par le compte de l'API quand elle répond.
+      // Jetons d'entrée estimés à 3 caractères par jeton (prudent), remplacés par le compte de l'API.
       const estimatedTokens = Math.ceil((prompt.system.length + prompt.input.length) / 3);
+      // Respect des limites par minute du niveau gratuit (requêtes et jetons d'entrée).
+      await waitForRateLimit(model, estimatedTokens);
       const startedAt = now();
+      const entry = { at: startedAt, tokens: estimatedTokens };
+      recent.get(model.id)!.push(entry);
       report.requests++;
+      requestsByModel.set(model.id, (requestsByModel.get(model.id) ?? 0) + 1);
       const result = await client.generate({
         model: model.id,
         system: prompt.system,
         input: prompt.input,
         thinkingLevel: model.thinkingLevel,
         temperature: model.temperature,
-        timeoutMs: config.requestTimeoutMs,
+        timeoutMs,
       });
 
-      const tokens = (result.ok ? result.totalTokens : null) ?? estimatedTokens;
-      const pause = Math.max(60_000 / model.requestsPerMinute, (tokens / model.tokensPerMinute) * 60_000) / config.rateLimitMargin;
-      nextAllowedAt.set(model.id, startedAt + pause);
+      // Une requête refusée compte aussi : AI Studio montre des requêtes en échec décomptées.
+      if (result.ok && result.inputTokens) entry.tokens = result.inputTokens;
 
       if (result.ok) {
         const { valid, rejected } = parseAssessments(result.text, prompt.sentTexts, model.id);
@@ -122,7 +155,7 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
         report.byModel[model.id] = (report.byModel[model.id] ?? 0) + valid.size;
         // Une réponse hors schéma ou incohérente laisse les offres concernées sur les mots-clés, sans nouvel essai.
         if (rejected.length > 0) report.notes.push(`${model.id} : ${rejected.length} réponse(s) écartée(s) (${[...new Set(rejected.map((r) => r.replace(/^o\d+ : /, '')))].join(', ')})`);
-        if (isLast) lastModelFailedBatches = 0;
+        failedBatches.set(model.id, 0);
         return true;
       }
 
@@ -144,9 +177,11 @@ export async function assessJobs(jobs: readonly ScoredJob[], options: AssessOpti
         continue;
       }
       report.notes.push(`${model.id} : ${result.reason}, lot de ${batch.length} offres ${isLast ? 'laissé sur les mots-clés' : 'confié au modèle suivant'}`);
-      if (isLast && ++lastModelFailedBatches >= config.lastModelMaxFailedBatches) {
+      const failures = (failedBatches.get(model.id) ?? 0) + 1;
+      failedBatches.set(model.id, failures);
+      if (failures >= config.maxFailedBatchesPerModel) {
         disabled.add(model.id);
-        report.notes.push(`${model.id} : ${lastModelFailedBatches} lots refusés d'affilée, modèle écarté pour cette exécution`);
+        report.notes.push(`${model.id} : ${failures} lots refusés d'affilée, modèle écarté pour cette exécution`);
       }
       return false;
     }
