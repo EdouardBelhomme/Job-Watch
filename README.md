@@ -1,120 +1,131 @@
 # job-watch
 
-Agent personnel de veille d'offres d'emploi. Chaque jour, il collecte des offres de développeur à Bordeaux et à Stockholm, écarte celles qui ne correspondent pas au profil, les fait noter et résumer par une IA, puis envoie un mail récapitulatif.
+[![CI](https://github.com/EdouardBelhomme/Job-Watch/actions/workflows/ci.yml/badge.svg)](https://github.com/EdouardBelhomme/Job-Watch/actions/workflows/ci.yml)
 
-Il fonctionne avec des services gratuits, sans carte bancaire, et sans scraping de LinkedIn, Indeed, Welcome to the Jungle, HelloWork, APEC ou francetravail.fr.
+A personal job-search agent. Every morning it collects developer job ads in Bordeaux and
+Stockholm, drops the ones that do not fit a junior full-stack TypeScript profile, has an AI
+rate and summarize the rest, and mails a digest sorted by relevance.
 
-## Fonctionnement
+It runs for free on GitHub Actions, with free APIs only, no credit card, and no scraping of job
+boards that forbid it.
 
+## How it works
+
+```mermaid
+flowchart LR
+    sources["Job sources<br/>JobTech, JobAd Links,<br/>28 company career sites"] --> collect[Collect]
+    collect --> score[Keyword score]
+    score --> dedupe[Deduplicate]
+    dedupe --> seen{Already sent?}
+    seen -- yes --> drop([Skipped])
+    seen -- no --> ai[AI rating and summary]
+    ai --> mail[Digest mail]
+    mail --> history[("data/seen.json")]
 ```
-collecte → dédoublonnage → retrait du déjà envoyé → score par mots-clés → IA → mail → seen.json
-```
 
-1. **Collecte** : chaque source est isolée. Une source en panne est signalée dans le mail et ne bloque pas les autres.
-2. **Dédoublonnage** : par identifiant, par lien d'annonce et par empreinte entreprise + intitulé + ville.
-3. **Score par mots-clés** : une offre doit citer la stack recherchée ou avoir un intitulé de développeur. Les stages, alternances et postes non techniques sont écartés.
-4. **IA** : note de 0 à 10, niveau demandé, langue exigée, mode de travail et résumé. Les annonces de Stockholm sont résumées en anglais, avec l'intitulé traduit ; celles de Bordeaux, en français.
-5. **Mail** : trois blocs (« À voir en premier », « À regarder », « Limite »), Bordeaux puis Stockholm. Chaque offre affiche son score de base et sa note IA.
-6. **Historique** : une offre envoyée, ou écartée par l'IA, n'est plus proposée pendant 90 jours.
+1. **Collect.** Each source runs in isolation: one that fails is reported in the mail and never
+   blocks the others.
+2. **Score.** Keyword rules keep jobs that mention the stack (TypeScript, React, Node.js) or have
+   a developer title, and drop internships, work-study and non-technical roles. Senior titles and
+   other stacks are penalized, not excluded.
+3. **Deduplicate.** The same ad found on several platforms is merged by id, by ad link and by a
+   company, title and city fingerprint.
+4. **Rate with AI.** A chain of Gemini and Gemma models rates each job from 0 to 10 against the
+   profile, extracts the level, the required language and the work mode, and writes a two-sentence
+   summary: in English for Stockholm, in French for Bordeaux.
+5. **Mail.** Three blocks (top, review, borderline), Bordeaux first, each job showing both its
+   keyword score and its AI rating. The digest is written in French.
+6. **Remember.** A job that was sent is not offered again for 90 days.
 
-L'IA n'est jamais bloquante. Si aucun modèle ne répond, l'offre part avec son score par mots-clés, la mention « Score IA : non noté » et un extrait de l'annonce dans sa langue d'origine.
+The AI never blocks the mail: when no model answers, jobs go out with their keyword score and an
+excerpt of the ad.
 
-## Sources
+## Highlights
 
-| Source | Zone | État |
-|---|---|---|
-| JobTech JobSearch (Platsbanken) | Stockholm | active, sans clé |
-| JobTech JobAd Links | Stockholm | active, sans clé, hors annonces Platsbanken |
-| Sites carrières : Greenhouse, Lever, Ashby, SmartRecruiters, Teamtailor | Bordeaux et Stockholm | active, sans clé, liste dans `config/companies.ts` |
-| France Travail | Bordeaux | désactivée, accès à l'API en attente |
-| Alertes mail lues en IMAP | Bordeaux | prévue, pas encore écrite |
+- **Resilient AI chain.** Seven models from the most capable to the most available, per-batch
+  fallback on 429 or 503, circuit breakers, a sliding-window rate limiter and per-run budgets
+  keep the free tier usable when Google is overloaded.
+- **Untrusted input handled as data.** Ads are wrapped in tags with a random nonce, answers are
+  validated against a strict schema, and a claimed seniority is only kept when its quote is
+  found in the ad.
+- **Commitments enforced by code.** Jobs from France Travail can never reach an AI model: a
+  branded type, a runtime assertion and tests guard it.
+- **Zero cost.** Public APIs without keys, the Gemini free tier, Gmail SMTP and GitHub Actions.
+- **Tested.** 113 tests run without network access; strict TypeScript, Prettier and a comment
+  checker run in CI.
 
-Bordeaux est aujourd'hui peu couvert : peu d'employeurs locaux utilisent les sites carrières interrogés.
+## Quick start
 
-## Installation
-
-Prérequis : Node.js 22 ou plus.
+Requirements: Node.js 22 or later.
 
 ```sh
 npm install
 cp .env.example .env
+npm run dev -- --dry-run
 ```
 
-Renseigner ensuite `.env`, qui n'est jamais commité :
+The dry run writes the mail to `out/mail.html` and the rated jobs to `out/jobs.json`, without
+sending anything. Fill in `.env` to enable the AI and the mail delivery:
 
-| Variable | Rôle | Obligatoire |
-|---|---|---|
-| `GMAIL_USER` | compte Gmail expéditeur | pour envoyer |
-| `GMAIL_APP_PASSWORD` | mot de passe d'application Gmail (validation en deux étapes requise) | pour envoyer |
-| `MAIL_TO` | destinataire, une seule adresse | pour envoyer |
-| `GEMINI_API_KEY` | clé Google AI Studio, niveau gratuit | non |
-| `FRANCE_TRAVAIL_CLIENT_ID`, `FRANCE_TRAVAIL_CLIENT_SECRET` | inutilisées tant que la source est désactivée | non |
+| Variable                                                   | Purpose                                                 | Required |
+| ---------------------------------------------------------- | ------------------------------------------------------- | -------- |
+| `GMAIL_USER`                                               | Gmail account sending the digest                        | to send  |
+| `GMAIL_APP_PASSWORD`                                       | Gmail app password (2-step verification required)       | to send  |
+| `MAIL_TO`                                                  | recipient, a single address                             | to send  |
+| `GEMINI_API_KEY`                                           | Google AI Studio key, free tier                         | no       |
+| `FRANCE_TRAVAIL_CLIENT_ID`, `FRANCE_TRAVAIL_CLIENT_SECRET` | France Travail API, unused while the source is disabled | no       |
 
-## Utilisation
+## Commands
 
-| Commande | Effet |
-|---|---|
-| `npm run dev -- --dry-run` | écrit le mail dans `out/mail.html` et les offres dans `out/offres.json` ; n'envoie rien |
-| `npm run dev -- --send-test` | envoie le mail avec l'objet préfixé `[TEST]`, sans modifier l'historique |
-| `npm run dev` | **envoie réellement le mail** et met à jour `data/seen.json` |
-| `npm test` | lance les tests, sans appel réseau |
-| `npm run typecheck` | vérifie les types |
+| Command                      | Effect                                                                |
+| ---------------------------- | --------------------------------------------------------------------- |
+| `npm run dev -- --dry-run`   | writes `out/mail.html` and `out/jobs.json`; sends nothing             |
+| `npm run dev -- --send-test` | sends the mail with a `[TEST]` subject; the history is left unchanged |
+| `npm run dev`                | **sends the real mail** and updates `data/seen.json`                  |
+| `npm run check`              | type check, comment rules, formatting and tests                       |
+| `npm test`                   | tests only, without network access                                    |
 
-Options, à ajouter après `--` :
+Options, after `--`: `--lookback-days=N` (1 to 365, default 3) and `--ignore-seen` (treat jobs
+already sent as new). With an API key, every command except the tests calls the AI and uses the
+daily free quota.
 
-- `--lookback-days=N` : remonte N jours, de 1 à 365 (3 par défaut). Les sources ne renvoient que les annonces encore ouvertes.
-- `--ignore-seen` : traite aussi les offres déjà envoyées. Sans `--dry-run` ni `--send-test`, elles sont renvoyées pour de bon.
+## Sources
 
-Les trois premières commandes appellent l'IA si la clé est présente, y compris `--dry-run`, et consomment donc le quota du jour.
+| Source                                                              | Area                | Status                                   |
+| ------------------------------------------------------------------- | ------------------- | ---------------------------------------- |
+| JobTech JobSearch (Platsbanken)                                     | Stockholm           | active, no key                           |
+| JobTech JobAd Links                                                 | Stockholm           | active, no key, non-Platsbanken ads only |
+| Career sites: Greenhouse, Lever, Ashby, SmartRecruiters, Teamtailor | Bordeaux, Stockholm | active, no key, `config/companies.ts`    |
+| France Travail                                                      | Bordeaux            | disabled, API access pending             |
+| Job alert mails read over IMAP                                      | Bordeaux            | planned                                  |
 
-Aucun mail ne part s'il n'y a pas de nouvelle offre et qu'aucune source n'est en erreur. Un envoi en échec termine l'exécution en erreur et laisse l'historique intact.
-
-## Exécution quotidienne
-
-Le workflow [`.github/workflows/daily.yml`](.github/workflows/daily.yml) lance les tests, puis la veille, puis commite `data/seen.json` si le mail est parti. Il faut créer les secrets `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `MAIL_TO` et `GEMINI_API_KEY` dans le dépôt (Settings → Secrets and variables → Actions).
-
-Il est planifié à 06:55 UTC, mais GitHub peut retarder les tâches planifiées : en novembre 2026, les mails arrivaient plutôt entre 15 h et 20 h. Pour une heure fiable, un service externe peut lancer le workflow par l'API (`workflow_dispatch`).
-
-Le workflow modifiant `data/seen.json` sur GitHub, faire un `git pull` avant de lancer un envoi local.
-
-## Configuration
-
-| Fichier | Contenu |
-|---|---|
-| `config/search.ts` | zones, fenêtre de collecte, activation de France Travail |
-| `config/companies.ts` | entreprises dont le site carrières est interrogé |
-| `config/scoring.ts` | règles de mots-clés, exclusions, seuils sans IA |
-| `config/ai.ts` | chaîne de modèles, budgets, délais, seuils et plafonds de la note IA |
-| `src/aiPrompt.ts` | profil recherché et grille de notation donnés à l'IA |
-
-Pour ajouter une entreprise, repérer son ATS d'après l'adresse de sa page carrières, puis vérifier que l'identifiant renvoie des offres. SmartRecruiters répond avec succès, mais sans offre, pour un identifiant inconnu.
-
-## IA
-
-Les modèles Gemini et Gemma sont essayés dans l'ordre de `config/ai.ts`. Un modèle saturé passe son lot au suivant, et il est écarté pour l'exécution après deux refus d'affilée. Le niveau gratuit est souvent surchargé : certaines offres peuvent rester sans note.
-
-Garde-fous appliqués dans le code :
-
-- le texte des annonces est traité comme une donnée non fiable, et toute réponse hors schéma est ignorée ;
-- le niveau n'est retenu que si la citation fournie par le modèle figure dans l'annonce ;
-- la note est plafonnée à 4 si le suédois est requis, si le poste est senior ou s'il exige au moins 3 ans d'expérience ;
-- une offre notée 2 ou moins n'est pas envoyée.
-
-## Données
-
-- `data/seen.json` ne contient que des empreintes tronquées et la date du premier envoi.
-- Le texte des annonces et une description du profil, sans nom, sont envoyés à l'API Gemini.
-- Les offres France Travail ne sont jamais transmises à une IA, et seule l'empreinte de leur identifiant est conservée. Des tests échouent si l'interdiction de l'IA est contournée.
-
-## Organisation du code
+## Project structure
 
 ```
-config/        réglages
-data/          historique des offres envoyées
-src/sources/   une source par fichier
-src/index.ts   enchaînement des étapes
-src/assess.ts  étage IA ; src/gemini.ts : client de l'API
-src/policy.ts  règles d'usage par source ; src/llm.ts : garde-fou IA
-src/mail.ts    rendu du mail ; src/send.ts : envoi
-test/          tests
+config/          settings: sources, companies, keyword rules, AI chain
+data/seen.json   hashes of the jobs already sent (committed by the daily run)
+docs/            developer documentation
+scripts/         comment rules checker
+src/
+  index.ts       entry point; cli.ts parses options, run.ts chains the steps
+  sources/       one module per source, ats/ with one adapter per ATS
+  ai/            prompt, schema validation, Gemini client, model chain, classification
+  mail/          French rendering of the digest and SMTP delivery
+  lib/           HTTP, HTML, text and URL helpers
+test/            unit and integration tests, no network
 ```
+
+## Documentation
+
+- [Architecture](docs/architecture.md): pipeline, modules, data model, design decisions.
+- [Sources](docs/sources.md): APIs used, what was verified, how to add a company.
+- [AI stage](docs/ai.md): model chain, safeguards, rate limits, observed behavior.
+- [Operations](docs/operations.md): daily workflow, secrets, schedule, troubleshooting.
+- [Development](docs/development.md): conventions, tests, adding a source.
+
+## Data and privacy
+
+- `data/seen.json` only holds truncated SHA-256 hashes and the day each job was first sent.
+- Ad texts and an anonymous description of the profile are sent to the Gemini API.
+- France Travail jobs are never sent to an AI, and only a hash of their id is kept.
+- Credentials live in `.env` locally and in GitHub secrets; neither is ever committed.
