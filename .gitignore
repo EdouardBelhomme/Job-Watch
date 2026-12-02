@@ -2,8 +2,8 @@ node_modules/
 .env
 dist/
 CLAUDE.md
-# Mails d'exemple bruts (adresses et liens personnels) : jamais commités.
+# Raw sample mails (personal addresses and links): never committed.
 test/fixtures/mail/raw/
 
-# Mail du mode d'essai (npm run dev -- --dry-run).
+# Output of the dry run (npm run dev -- --dry-run).
 out/

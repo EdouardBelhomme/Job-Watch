@@ -1,65 +1,73 @@
+/**
+ * History of jobs already sent, kept in data/seen.json: hash → day of first sending (YYYY-MM-DD).
+ * Nothing else is written there: no title, company, link or clear-text id.
+ */
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import { fingerprint } from './dedupe.js';
+import { computeFingerprint } from './dedupe.js';
 import { sourcePolicies } from './policy.js';
 import type { Job } from './types.js';
 
-/**
- * Historique des offres déjà envoyées : empreinte → date du premier envoi (AAAA-MM-JJ).
- * Rien d'autre n'y est écrit : ni intitulé, ni entreprise, ni lien, ni identifiant en clair.
- */
 export type Seen = Record<string, string>;
 
 export const SEEN_PATH = 'data/seen.json';
 export const RETENTION_DAYS = 90;
 
-const hash = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24);
+const DAY_MS = 24 * 60 * 60 * 1000;
 
-const isoDay = (date: Date) => date.toISOString().slice(0, 10);
+function hash(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 24);
+}
+
+function toIsoDay(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
 
 /**
- * Empreintes d'une offre : une par identifiant connu, plus celle du contenu (entreprise + intitulé
- * + ville) pour reconnaître une republication, sauf si la source l'interdit (France Travail).
+ * Hashes of a job: one per known id, plus one of its content (company + title + city) to
+ * recognize a republished ad, unless the source forbids it (France Travail).
  */
-export function seenKeys(job: Job): string[] {
+export function computeSeenKeys(job: Job): string[] {
   const keys = [job.id, ...(job.alsoKnownAs ?? [])].map((id) => hash(`id:${id}`));
-  const print = sourcePolicies[job.source].contentFingerprintInSeen ? fingerprint(job) : null;
-  if (print) keys.push(hash(`fp:${print}`));
+  const allowed = sourcePolicies[job.source].contentFingerprintInSeen;
+  const fingerprint = allowed ? computeFingerprint(job) : null;
+  if (fingerprint) keys.push(hash(`fp:${fingerprint}`));
   return keys;
 }
 
 export function isSeen(seen: Seen, job: Job): boolean {
-  return seenKeys(job).some((key) => key in seen);
+  return computeSeenKeys(job).some((key) => key in seen);
 }
 
-/** Ajoute les offres envoyées (sans toucher aux dates existantes) et retire les entrées trop anciennes. */
+/** Adds the jobs sent, without changing existing days, and drops entries older than the retention. */
 export function updateSeen(seen: Seen, sent: Job[], today: Date): Seen {
-  const limit = isoDay(new Date(today.getTime() - RETENTION_DAYS * 24 * 60 * 60 * 1000));
-  const next: Seen = {};
-  for (const [key, day] of Object.entries(seen)) {
-    if (day >= limit) next[key] = day;
-  }
+  const limit = toIsoDay(new Date(today.getTime() - RETENTION_DAYS * DAY_MS));
+  const next: Seen = Object.fromEntries(Object.entries(seen).filter(([, day]) => day >= limit));
   for (const job of sent) {
-    for (const key of seenKeys(job)) next[key] ??= isoDay(today);
+    for (const key of computeSeenKeys(job)) next[key] ??= toIsoDay(today);
   }
   return next;
 }
 
+/**
+ * A missing file means a first run. An unreadable file stops the run instead: starting again
+ * from an empty history would resend 90 days of jobs.
+ */
 export async function loadSeen(path = SEEN_PATH): Promise<Seen> {
   try {
     const data: unknown = JSON.parse(await readFile(path, 'utf8'));
-    if (typeof data !== 'object' || data === null || Array.isArray(data)) throw new Error(`${path} : format inattendu`);
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+      throw new Error(`${path}: unexpected format`);
+    }
     return data as Seen;
-  } catch (err) {
-    // Fichier absent = premier lancement. Un fichier illisible doit en revanche arrêter l'exécution :
-    // repartir de zéro renverrait 90 jours d'offres.
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw err;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    throw error;
   }
 }
 
+/** Writes the history with sorted keys, so that the daily committed diff stays readable. */
 export async function saveSeen(seen: Seen, path = SEEN_PATH): Promise<void> {
-  // Clés triées : le diff commité chaque jour reste lisible.
   const sorted = Object.fromEntries(Object.entries(seen).sort(([a], [b]) => a.localeCompare(b)));
   await writeFile(path, `${JSON.stringify(sorted, null, 2)}\n`);
 }

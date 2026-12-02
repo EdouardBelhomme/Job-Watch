@@ -1,14 +1,16 @@
-import { searchConfig } from '../../config/search.js';
-import { request } from '../http.js';
+/**
+ * JobTech JobAd Links: ads of other Swedish job sites (thehub.io, ingenjorsjobb.se…) on top of
+ * Platsbanken, with a truncated description. Reference: https://links.api.jobtechdev.se (Swagger).
+ */
+import { searchConfig, type JobtechLinksConfig } from '../../config/search.js';
 import { sourcePolicies } from '../policy.js';
 import type { FetchContext, Job, JobSource } from '../types.js';
+import { buildSearchParams, fetchAllHits } from './jobtechApi.js';
+import { UNTITLED } from './shared.js';
 
-// JobAd Links : annonces d'autres sites suédois (thehub.io, ingenjorsjobb.se, studentjob.se…) en plus
-// de Platsbanken. Documentation : https://links.api.jobtechdev.se (Swagger, v1.4.5). Aucune clé.
-// Format confirmé par appel réel le 11/11/2026.
 const SEARCH_URL = 'https://links.api.jobtechdev.se/joblinks';
-const PAGE_SIZE = 100; // maximum accepté par l'API
-const MAX_OFFSET = 2000; // plafond de l'API
+const PLATSBANKEN = /arbetsformedlingen\.se\/platsbanken\/annonser\/(\d+)/;
+const DEFAULT_LOCATION = 'Stockholms län';
 
 interface LinksAddress {
   municipality?: string | null;
@@ -16,89 +18,62 @@ interface LinksAddress {
   region_concept_id?: string | null;
 }
 
-interface LinksHit {
+export interface LinksHit {
   id: string;
   headline?: string;
-  /** Début de l'annonce, tronqué (quelques centaines de caractères) et sans sauts de ligne. */
+  /** Beginning of the ad, truncated to a few hundred characters, without line breaks. */
   brief?: string | null;
   employer?: { name?: string | null };
   workplace_addresses?: LinksAddress[];
-  /** Date sans heure (« 2026-11-10T00:00:00 »). */
+  /** Day without time ("2026-11-10T00:00:00"). */
   publication_date?: string;
   source_links?: Array<{ label?: string; url?: string }>;
 }
 
-interface LinksResponse {
-  total: { value: number };
-  hits: LinksHit[];
-}
-
-const PLATSBANKEN = /arbetsformedlingen\.se\/platsbanken\/annonser\/(\d+)/;
-
-export function toJob(hit: LinksHit, regions: string[] = searchConfig.jobtechLinks.regions): Job | null {
+/**
+ * An ad also published on Platsbanken exists in JobSearch under that id: the alias lets the
+ * deduplication keep the JobSearch version, which has the full description. An ad with several
+ * places shows the one inside the requested regions.
+ */
+export function toJob(
+  hit: LinksHit,
+  regions: string[] = searchConfig.jobtechLinks.regions,
+): Job | null {
   const links = (hit.source_links ?? []).flatMap((link) => (link.url ? [link.url] : []));
   if (links.length === 0) return null;
-
-  // Une annonce aussi publiée sur Platsbanken existe dans JobSearch sous cet identifiant :
-  // l'alias permet à l'orchestrateur de garder la version JobSearch (description complète).
-  // Sans effet tant que `excludeSource` écarte Platsbanken côté serveur ; utile si on le retire.
   const platsbankenIds = links.flatMap((url) => PLATSBANKEN.exec(url)?.[1] ?? []);
-
-  // Une annonce peut avoir plusieurs lieux : on affiche celui qui est dans la zone demandée.
   const addresses = hit.workplace_addresses ?? [];
-  const address = addresses.find((a) => a.region_concept_id && regions.includes(a.region_concept_id)) ?? addresses[0];
-
+  const inRegion = addresses.find((address) => regions.includes(address.region_concept_id ?? ''));
+  const address = inRegion ?? addresses[0];
   return {
     id: `jobtech-links:${hit.id}`,
     source: 'jobtech-links',
     sourceId: hit.id,
     alsoKnownAs: platsbankenIds.map((id) => `jobtech:${id}`),
     area: 'stockholm',
-    title: hit.headline?.trim() || '(sans titre)',
+    title: hit.headline?.trim() || UNTITLED,
     company: hit.employer?.name ?? null,
-    location: address?.municipality ?? address?.region ?? 'Stockholms län',
+    location: address?.municipality ?? address?.region ?? DEFAULT_LOCATION,
     description: hit.brief ?? '',
-    // De préférence le site d'origine plutôt que la copie sur Platsbanken.
     url: links.find((url) => !PLATSBANKEN.test(url)) ?? links[0]!,
     publishedAt: hit.publication_date ?? null,
     contractType: null,
-    experience: null,
     salary: null,
     llmAllowed: sourcePolicies['jobtech-links'].llmAllowed,
   };
 }
 
-export const jobtechLinks: JobSource = {
-  name: 'jobtech-links',
+export class JobtechLinksSource implements JobSource {
+  readonly name = 'jobtech-links';
+
+  constructor(private readonly config: JobtechLinksConfig = searchConfig.jobtechLinks) {}
 
   async fetchJobs({ lookbackDays }: FetchContext): Promise<Job[]> {
-    const { regions, occupationFields, excludeSource } = searchConfig.jobtechLinks;
-    const jobs: Job[] = [];
-    let fetched = 0;
+    const params = buildSearchParams(this.config, lookbackDays);
+    if (this.config.excludeSource) params.set('exclude_source', this.config.excludeSource);
+    const hits = await fetchAllHits<LinksHit>(SEARCH_URL, params);
+    return hits.flatMap((hit) => toJob(hit, this.config.regions) ?? []);
+  }
+}
 
-    for (let offset = 0; offset <= MAX_OFFSET; offset += PAGE_SIZE) {
-      const params = new URLSearchParams({
-        // Comme pour JobSearch, un nombre seul = « publié dans les N dernières minutes ».
-        'published-after': String(lookbackDays * 24 * 60),
-        sort: 'pubdate-desc',
-        limit: String(PAGE_SIZE),
-        offset: String(offset),
-      });
-      for (const region of regions) params.append('region', region);
-      for (const field of occupationFields) params.append('occupation-field', field);
-      if (excludeSource) params.set('exclude_source', excludeSource);
-
-      const res = await request(`${SEARCH_URL}?${params}`);
-      const data = (await res.json()) as LinksResponse;
-      fetched += data.hits.length;
-      for (const hit of data.hits) {
-        const job = toJob(hit, regions);
-        if (job) jobs.push(job);
-      }
-
-      if (data.hits.length < PAGE_SIZE || fetched >= data.total.value) break;
-    }
-
-    return jobs;
-  },
-};
+export const jobtechLinks = new JobtechLinksSource();

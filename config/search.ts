@@ -1,75 +1,114 @@
-/** Paramètres de collecte : ce qu'on demande aux API. Le tri fin se fait dans config/scoring.ts. */
+/** Collection settings: what each source is asked for. Fine filtering is in config/scoring.ts. */
+import type { Area } from '../src/types.js';
 
-export const searchConfig = {
-  /** 3 jours : couvre un week-end ou une exécution ratée. Mettre 31 pour le tout premier envoi. */
+export interface FranceTravailConfig {
+  /** Off until France Travail grants the `api_offresdemploiv2` scope; no call is made when off. */
+  enabled: boolean;
+  /** Commitment: fewer than 20 calls a day. 9 per run leaves room for one manual run a day. */
+  maxCallsPerRun: number;
+  department: string;
+  /** One search per entry, merged afterwards; keys are raw API parameters. */
+  queries: Array<Record<string, string>>;
+  /** `CDI` to only ask for permanent contracts, null for every contract. */
+  contractType: string | null;
+}
+
+export interface JobtechConfig {
+  regions: string[];
+  occupationFields: string[];
+}
+
+export interface JobtechLinksConfig extends JobtechConfig {
+  /** Source excluded server-side (label of `source_links`), or null to ask for everything. */
+  excludeSource: string | null;
+}
+
+export interface AtsConfig {
+  /** Places kept, matched as whole words against the normalized location of each posting. */
+  zones: Record<Area, string[]>;
+  /** Companies fetched in parallel; calls to one company stay sequential. */
+  concurrency: number;
+  /** SmartRecruiters: pages of 100 postings per company and country. */
+  smartRecruitersMaxPages: number;
+}
+
+export interface SearchConfig {
+  /** Three days cover a weekend or a missed run. */
+  lookbackDays: number;
+  franceTravail: FranceTravailConfig;
+  jobtech: JobtechConfig;
+  jobtechLinks: JobtechLinksConfig;
+  ats: AtsConfig;
+}
+
+export const searchConfig: SearchConfig = {
   lookbackDays: 3,
-
   franceTravail: {
-    /**
-     * Interrupteur. L'API « Offres d'emploi » n'est plus en libre-service : tant que France Travail
-     * n'a pas accordé le scope `api_offresdemploiv2`, laisser `false`. Désactivée, la source
-     * n'émet aucun appel et apparaît « en attente d'accès » dans le résumé.
-     */
     enabled: false,
-    /**
-     * Engagement : moins de 20 appels par jour. 9 par exécution (jeton compris) laisse la place
-     * à l'exécution planifiée plus un lancement manuel le même jour (18 appels).
-     */
     maxCallsPerRun: 9,
-    departement: '33',
-    /**
-     * Une requête par entrée, fusionnées ensuite. M1805 = Études et développement informatique,
-     * M1855 = Développeur web (ROME 4.0). Si l'API refuse un code, seule cette requête échoue.
-     */
-    queries: [
-      { codeROME: 'M1805' },
-      { codeROME: 'M1855' },
-      { motsCles: 'développeur' },
-    ] as Array<Record<string, string>>,
-    /** 'CDI' pour ne demander que les CDI, null pour tout récupérer. */
-    typeContrat: 'CDI' as string | null,
+    department: '33',
+    /** ROME codes M1805 (software development) and M1855 (web developer), plus a keyword search. */
+    queries: [{ codeROME: 'M1805' }, { codeROME: 'M1855' }, { motsCles: 'développeur' }],
+    contractType: 'CDI',
   },
-
   jobtech: {
-    /** 01 = Stockholms län (Stockholm, Solna, Sundbyberg, Kista…). */
+    /** 01: Stockholms län (Stockholm, Solna, Sundbyberg, Kista…). */
     regions: ['01'],
-    /** apaJ_2ja_LuF = domaine Data/IT de la taxonomie JobTech. */
+    /** apaJ_2ja_LuF: the Data/IT occupation field of the JobTech taxonomy. */
     occupationFields: ['apaJ_2ja_LuF'],
   },
-
-  /** JobAd Links : mêmes filtres que JobSearch, mais les régions sont des identifiants de taxonomie. */
   jobtechLinks: {
-    /** CifL_Rzy_Mku = Stockholms län. */
+    /** CifL_Rzy_Mku: Stockholms län, as a taxonomy id (this API does not take region codes). */
     regions: ['CifL_Rzy_Mku'],
-    /** apaJ_2ja_LuF = Data/IT. Ici le domaine est attribué automatiquement par JobTech, pas par l'employeur. */
+    /** Data/IT; here the field is assigned automatically by JobTech, not by the employer. */
     occupationFields: ['apaJ_2ja_LuF'],
-    /**
-     * Source écartée côté serveur (libellé de `source_links`). Les annonces Platsbanken sont déjà
-     * fournies par JobSearch, avec leur description complète. null pour tout demander.
-     */
-    excludeSource: 'arbetsformedlingen.se' as string | null,
+    /** Platsbanken ads already come from JobSearch, with their full description. */
+    excludeSource: 'arbetsformedlingen.se',
   },
-
-  /** API publiques des ATS. La liste des entreprises est dans config/companies.ts. */
   ats: {
-    /**
-     * Lieux retenus, comparés au lieu de chaque offre après normalisation (minuscules, sans accents),
-     * en mots entiers. Pas de « Bruges » : la ville belge donnerait des faux positifs.
-     */
     zones: {
+      /** No "Bruges": the Belgian city would give false positives. */
       bordeaux: [
-        'bordeaux', 'gironde', 'merignac', 'pessac', 'talence', 'begles', 'cenon', 'lormont', 'floirac',
-        'le bouscat', 'blanquefort', 'gradignan', "villenave-d'ornon", 'le haillan', 'eysines',
-        'saint-medard-en-jalles', 'martillac', 'canejan', 'cestas', 'libourne',
+        'bordeaux',
+        'gironde',
+        'merignac',
+        'pessac',
+        'talence',
+        'begles',
+        'cenon',
+        'lormont',
+        'floirac',
+        'le bouscat',
+        'blanquefort',
+        'gradignan',
+        "villenave-d'ornon",
+        'le haillan',
+        'eysines',
+        'saint-medard-en-jalles',
+        'martillac',
+        'canejan',
+        'cestas',
+        'libourne',
       ],
       stockholm: [
-        'stockholm', 'solna', 'sundbyberg', 'kista', 'nacka', 'lidingo', 'danderyd', 'taby', 'sollentuna',
-        'jarfalla', 'huddinge', 'botkyrka', 'sodertalje', 'upplands vasby', 'bromma',
+        'stockholm',
+        'solna',
+        'sundbyberg',
+        'kista',
+        'nacka',
+        'lidingo',
+        'danderyd',
+        'taby',
+        'sollentuna',
+        'jarfalla',
+        'huddinge',
+        'botkyrka',
+        'sodertalje',
+        'upplands vasby',
+        'bromma',
       ],
     },
-    /** Entreprises interrogées en parallèle. Les appels vers une même entreprise restent séquentiels. */
     concurrency: 4,
-    /** SmartRecruiters : pages de 100 offres au plus par entreprise et par pays. */
     smartRecruitersMaxPages: 15,
   },
 };

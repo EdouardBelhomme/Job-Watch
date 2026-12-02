@@ -1,16 +1,17 @@
-name: Veille quotidienne
+name: Daily digest
 
 on:
   schedule:
-    # 06:55 UTC = 07:55 à Paris/Stockholm en hiver, 08:55 en été.
+    # 06:55 UTC: 07:55 in Paris and Stockholm in winter, 08:55 in summer. GitHub may start
+    # scheduled runs late; see docs/operations.md.
     - cron: '55 6 * * *'
   workflow_dispatch:
 
-# Nécessaire pour que le workflow puisse commiter data/seen.json.
+# Needed to commit data/seen.json.
 permissions:
   contents: write
 
-# Jamais deux exécutions en parallèle : elles se disputeraient seen.json.
+# Never two runs at once: they would compete for data/seen.json.
 concurrency:
   group: daily
   cancel-in-progress: false
@@ -25,37 +26,38 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
 
-      # Passer à `npm ci` (+ `cache: npm` ci-dessus) une fois package-lock.json commité.
-      - run: npm install
+      - run: npm ci
 
-      # Garde-fous : pas d'offre France Travail vers l'IA, budget d'appels respecté.
+      # Safeguards first: no France Travail job reaches the AI, the call budget holds.
       - run: npm test
 
-      - name: Lancer la veille
-        id: veille
+      - name: Run the digest
+        id: digest
         run: npm start
         env:
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           MAIL_TO: ${{ secrets.MAIL_TO }}
-          # Inutilisés tant que franceTravail.enabled vaut false dans config/search.ts.
+          # Unused while franceTravail.enabled is false in config/search.ts.
           FRANCE_TRAVAIL_CLIENT_ID: ${{ secrets.FRANCE_TRAVAIL_CLIENT_ID }}
           FRANCE_TRAVAIL_CLIENT_SECRET: ${{ secrets.FRANCE_TRAVAIL_CLIENT_SECRET }}
-          # Sans cette clé, le mail part quand même, avec le score par mots-clés.
+          # Without this key, the mail still leaves, with the keyword score only.
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-      # Seulement si le mail est parti : src/index.ts n'écrit `mail_sent=true` qu'après un envoi
-      # réussi et la mise à jour de seen.json. Un envoi en échec fait aussi échouer l'étape précédente.
-      - name: Commiter l'historique
-        if: success() && steps.veille.outputs.mail_sent == 'true'
+      # Only after a successful sending: src/run.ts writes `mail_sent=true` once the mail is sent
+      # and seen.json updated. The rebase absorbs a push made to main during the run.
+      - name: Commit the history
+        if: success() && steps.digest.outputs.mail_sent == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/seen.json
           if git diff --cached --quiet; then
-            echo "seen.json inchangé"
+            echo "seen.json unchanged"
           else
             git commit -m "chore: update seen.json"
+            git pull --rebase
             git push
           fi

@@ -1,22 +1,20 @@
+/**
+ * Usage rules per source. Commitments made to data providers are decided here and nowhere else.
+ *
+ * France Travail (access request for the "Offres d'emploi" API):
+ * - no job is sent to an AI model: `llmAllowed: false`, enforced by src/ai/guard.ts;
+ * - no content is kept: `contentInCiLogs: false` (GitHub keeps Actions logs) and
+ *   `contentFingerprintInSeen: false` (seen.json only keeps a hash of the job id);
+ * - fewer than 20 calls a day: per-run cap in config/search.ts and src/sources/franceTravail.ts.
+ */
 import type { SourceName } from './types.js';
 
-/**
- * Règles d'usage par source. C'est ici, et nulle part ailleurs, que se décident
- * les engagements pris auprès des fournisseurs de données.
- *
- * France Travail (demande d'accès à l'API « Offres d'emploi ») :
- *  - aucune offre transmise à un modèle d'IA → `llmAllowed: false`, vérifié par src/llm.ts ;
- *  - aucun contenu conservé → `contentInCiLogs: false` (les journaux GitHub Actions sont
- *    conservés par GitHub) et `contentFingerprintInSeen: false` (seen.json ne garde pour ces
- *    offres que l'empreinte de leur identifiant, pas celle dérivée de l'entreprise et de l'intitulé) ;
- *  - moins de 20 appels par jour → plafond par exécution dans config/search.ts.
- */
 export interface SourcePolicy {
-  /** Les offres de cette source peuvent-elles être envoyées à un modèle d'IA ? */
+  /** Whether jobs from this source may be sent to an AI model. */
   llmAllowed: boolean;
-  /** Le détail des offres (intitulé, entreprise, lien) peut-il apparaître dans les journaux de CI ? */
+  /** Whether job details (title, company, link) may appear in CI logs. */
   contentInCiLogs: boolean;
-  /** seen.json peut-il garder l'empreinte entreprise + intitulé + ville, en plus de celle de l'identifiant ? */
+  /** Whether seen.json may keep the company + title + city hash, on top of the id hash. */
   contentFingerprintInSeen: boolean;
 }
 
